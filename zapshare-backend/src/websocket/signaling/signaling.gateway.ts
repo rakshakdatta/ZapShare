@@ -3,15 +3,9 @@ import type { Server, Socket } from 'socket.io';
 import type { DeviceProfile } from '../../device/device.entity';
 import type { DeviceService } from '../../device/device.service';
 import type { FileTransferHistory } from '../../device/history.entity';
+import { PeerLinks } from './peer-links';
+import { FileInfo, hasFiles, Peer, Reply } from './signaling.types';
 
-type Peer = {
-  name: string;
-  role: 'sender' | 'receiver';
-  code?: string;
-  deviceId?: string;
-};
-
-type FileInfo = { name: string; size: number };
 type EndReason =
   | 'completed'
   | 'declined'
@@ -28,29 +22,7 @@ type Session = {
   timeout: ReturnType<typeof setTimeout>;
 };
 
-type Reply = { ok: true } | { ok: false; error: string };
 type Acknowledge = (reply: Reply & { code?: string }) => void;
-
-function hasFiles(value: unknown): value is FileInfo[] {
-  return (
-    Array.isArray(value) &&
-    value.length > 0 &&
-    value.length <= 1000 &&
-    value.every(
-      (file: FileInfo | null) =>
-        file &&
-        typeof file.name === 'string' &&
-        file.name.length > 0 &&
-        file.name.length <= 255 &&
-        file.name !== '.' &&
-        file.name !== '..' &&
-        // eslint-disable-next-line no-control-regex -- Control characters are invalid in file names.
-        !/[\\/\x00-\x1f]/.test(file.name) &&
-        Number.isSafeInteger(file.size) &&
-        file.size >= 0,
-    )
-  );
-}
 
 export class SignalingGateway {
   private readonly peers = new Map<string, Peer>();
@@ -58,10 +30,21 @@ export class SignalingGateway {
   private readonly sessions = new Map<string, Session>();
   private readonly sessionBySocket = new Map<string, string>();
 
+  readonly links: PeerLinks;
+
   constructor(
     readonly server: Server,
     private readonly devices?: DeviceService,
-  ) {}
+  ) {
+    this.links = new PeerLinks(
+      server,
+      this.peers,
+      this.receiversByCode,
+      (socketId) => this.isBusy(socketId),
+      () => this.publishReceivers(),
+      devices,
+    );
+  }
 
   attach(client: Socket, profile: DeviceProfile) {
     client.on(
@@ -106,10 +89,12 @@ export class SignalingGateway {
     client.on('transfer-received', (data: { id: string }) => {
       void this.finishReceiving(client, data?.id);
     });
+    this.links.attach(client);
     client.on('disconnect', () => this.handleDisconnect(client));
   }
 
   handleDisconnect(client: Socket) {
+    this.links.disconnect(client);
     const peer = this.peers.get(client.id);
     if (peer?.code) this.receiversByCode.delete(peer.code);
     this.peers.delete(client.id);
@@ -186,10 +171,10 @@ export class SignalingGateway {
         ok: false,
         error: 'That receiver is offline or the code has changed.',
       };
-    if (this.sessions.has(data.id) || this.sessionBySocket.has(client.id)) {
+    if (this.sessions.has(data.id) || this.isBusy(client.id)) {
       return { ok: false, error: 'A transfer is already in progress.' };
     }
-    if (this.sessionBySocket.has(receiver)) {
+    if (this.isBusy(receiver)) {
       return { ok: false, error: 'That receiver is busy.' };
     }
 
@@ -312,6 +297,11 @@ export class SignalingGateway {
     this.endSession(session, 'completed', historySaved);
   }
 
+  // Busy with a one-off transfer or with a long-lived connection.
+  private isBusy(socketId: string) {
+    return this.sessionBySocket.has(socketId) || this.links.has(socketId);
+  }
+
   private getSession(client: Socket) {
     const id = this.sessionBySocket.get(client.id);
     return id ? this.sessions.get(id) : undefined;
@@ -338,7 +328,7 @@ export class SignalingGateway {
     const receivers = Array.from(this.receiversByCode, ([code, socketId]) => ({
       code,
       name: this.peers.get(socketId)!.name,
-      busy: this.sessionBySocket.has(socketId),
+      busy: this.isBusy(socketId),
     }));
     this.server.emit('receivers', receivers);
   }

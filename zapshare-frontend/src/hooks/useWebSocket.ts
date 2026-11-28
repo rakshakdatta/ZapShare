@@ -1,41 +1,49 @@
 'use client';
 
+// The live connection to the backend. It carries control messages only, never file bytes.
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { getBackendUrl } from '@/lib/backend-url';
-import type { EndReason, FileInfo, IncomingTransfer, Receiver, SignalMessage } from '@/lib/transfer';
+import type { EndReason, FileInfo, Receiver, SignalMessage } from '@/lib/transfer';
 
-type Registration = { role: 'sender' | 'receiver' };
+export type Role = 'sender' | 'receiver';
 type Reply = { ok: true; code?: string } | { ok: false; error: string };
 type Acknowledge = (reply: Reply) => void;
-type Request = { id: string; code: string; files: FileInfo[] };
-type Response = { id: string; accept: boolean };
-type TransferEnd = { id: string; reason: EndReason; historySaved?: boolean };
+type Ended = { id: string; reason: EndReason; historySaved?: boolean };
 
 type ServerEvents = {
   receivers: (receivers: Receiver[]) => void;
-  'incoming-transfer': (transfer: IncomingTransfer) => void;
-  'transfer-accepted': (transfer: { id: string }) => void;
-  'transfer-ended': (transfer: TransferEnd) => void;
-  signal: (message: SignalMessage) => void;
+  'incoming-connection': (request: { id: string; name: string }) => void;
+  'connection-accepted': (connection: { id: string }) => void;
+  'connection-ended': (connection: Ended) => void;
+  'connection-signal': (message: SignalMessage) => void;
+  'incoming-files': (offer: { id: string; sender: string; files: FileInfo[] }) => void;
+  'files-response': (response: { id: string; accepted: number[] }) => void;
+  'files-ended': (transfer: Ended) => void;
 };
 
 type ClientEvents = {
-  register: (registration: Registration, acknowledge: Acknowledge) => void;
-  'request-transfer': (request: Request, acknowledge: Acknowledge) => void;
-  'respond-transfer': (response: Response, acknowledge: Acknowledge) => void;
-  'end-transfer': (transfer: { id: string; completed: boolean }) => void;
-  'transfer-received': (transfer: { id: string }) => void;
-  signal: (message: SignalMessage) => void;
+  register: (registration: { role: Role }, acknowledge: Acknowledge) => void;
+  'request-connection': (request: { code: string }, acknowledge: Acknowledge) => void;
+  'respond-connection': (response: { id: string; accept: boolean }, acknowledge: Acknowledge) => void;
+  'connection-signal': (message: SignalMessage) => void;
+  'disconnect-peer': () => void;
+  'offer-files': (offer: { id: string; files: FileInfo[] }, acknowledge: Acknowledge) => void;
+  'respond-files': (response: { id: string; accepted: number[] }, acknowledge: Acknowledge) => void;
+  'cancel-files': (transfer: { id: string }) => void;
+  'files-received': (transfer: { id: string }) => void;
 };
 
 type Handlers = {
-  onIncoming?: (transfer: IncomingTransfer) => void;
-  onAccepted?: (id: string) => void;
-  onEnded: (transfer: TransferEnd) => void;
-  onSignal: (message: SignalMessage) => void;
-  onDisconnect: () => void;
+  onConnectionRequest: ServerEvents['incoming-connection'];
+  onConnectionAccepted: ServerEvents['connection-accepted'];
+  onConnectionEnded: ServerEvents['connection-ended'];
+  onConnectionSignal: ServerEvents['connection-signal'];
+  onIncomingFiles: ServerEvents['incoming-files'];
+  onFilesResponse: ServerEvents['files-response'];
+  onFilesEnded: ServerEvents['files-ended'];
+  onOffline: () => void;
 };
 
 type SignalingSocket = Socket<ServerEvents, ClientEvents>;
@@ -45,7 +53,7 @@ function checkReply(reply: Reply) {
   return reply;
 }
 
-export function useWebSocket(role: Registration['role'], handlers: Handlers) {
+export function useWebSocket(role: Role, handlers: Handlers) {
   const router = useRouter();
   const socketRef = useRef<SignalingSocket | null>(null);
   const callbacks = useRef(handlers);
@@ -55,7 +63,7 @@ export function useWebSocket(role: Registration['role'], handlers: Handlers) {
 
   useEffect(() => {
     callbacks.current = handlers;
-  }, [handlers]);
+  });
 
   useEffect(() => {
     const socket: SignalingSocket = io(getBackendUrl(), {
@@ -68,9 +76,7 @@ export function useWebSocket(role: Registration['role'], handlers: Handlers) {
     socket.on('connect', async () => {
       const connectionId = socket.id;
       try {
-        const reply = checkReply(await socket.timeout(5000).emitWithAck('register', {
-          role,
-        }));
+        const reply = checkReply(await socket.timeout(5000).emitWithAck('register', { role }));
         if (!socket.connected || socket.id !== connectionId || socketRef.current !== socket) return;
         setCode(reply.code);
         setStatus('ready');
@@ -86,14 +92,17 @@ export function useWebSocket(role: Registration['role'], handlers: Handlers) {
       setStatus('offline');
       setCode(undefined);
       setReceivers([]);
-      callbacks.current.onDisconnect();
+      callbacks.current.onOffline();
       if (reason === 'io server disconnect') router.replace('/sign-in');
     });
     socket.on('receivers', setReceivers);
-    socket.on('incoming-transfer', (event) => callbacks.current.onIncoming?.(event));
-    socket.on('transfer-accepted', ({ id }) => callbacks.current.onAccepted?.(id));
-    socket.on('transfer-ended', (event) => callbacks.current.onEnded(event));
-    socket.on('signal', (event) => callbacks.current.onSignal(event));
+    socket.on('incoming-connection', (event) => callbacks.current.onConnectionRequest(event));
+    socket.on('connection-accepted', (event) => callbacks.current.onConnectionAccepted(event));
+    socket.on('connection-ended', (event) => callbacks.current.onConnectionEnded(event));
+    socket.on('connection-signal', (event) => callbacks.current.onConnectionSignal(event));
+    socket.on('incoming-files', (event) => callbacks.current.onIncomingFiles(event));
+    socket.on('files-response', (event) => callbacks.current.onFilesResponse(event));
+    socket.on('files-ended', (event) => callbacks.current.onFilesEnded(event));
     socket.connect();
 
     return () => {
@@ -113,21 +122,29 @@ export function useWebSocket(role: Registration['role'], handlers: Handlers) {
     status,
     code,
     receivers,
-    async requestTransfer(request: Request) {
-      checkReply(await connectedSocket().timeout(5000).emitWithAck('request-transfer', request));
+    async requestConnection(code: string) {
+      checkReply(await connectedSocket().timeout(5000).emitWithAck('request-connection', { code }));
     },
-    async respond(response: Response) {
-      checkReply(await connectedSocket().timeout(5000).emitWithAck('respond-transfer', response));
+    async respondConnection(id: string, accept: boolean) {
+      checkReply(await connectedSocket().timeout(5000).emitWithAck('respond-connection', { id, accept }));
     },
     sendSignal(message: SignalMessage) {
-      connectedSocket().emit('signal', message);
+      connectedSocket().emit('connection-signal', message);
     },
-    endTransfer(id: string, completed = false) {
-      const socket = socketRef.current;
-      if (socket?.connected) socket.emit('end-transfer', { id, completed });
+    disconnectPeer() {
+      socketRef.current?.emit('disconnect-peer');
     },
-    finishReceiving(id: string) {
-      connectedSocket().emit('transfer-received', { id });
+    async offerFiles(id: string, files: FileInfo[]) {
+      checkReply(await connectedSocket().timeout(5000).emitWithAck('offer-files', { id, files }));
+    },
+    async respondFiles(id: string, accepted: number[]) {
+      checkReply(await connectedSocket().timeout(5000).emitWithAck('respond-files', { id, accepted }));
+    },
+    cancelFiles(id: string) {
+      socketRef.current?.emit('cancel-files', { id });
+    },
+    filesReceived(id: string) {
+      connectedSocket().emit('files-received', { id });
     },
   };
 }

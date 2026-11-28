@@ -2,12 +2,6 @@ export type FileInfo = { name: string; size: number };
 
 export type Receiver = { code: string; name: string; busy: boolean };
 
-export type IncomingTransfer = {
-  id: string;
-  sender: string;
-  files: FileInfo[];
-};
-
 export type SignalMessage =
   | { id: string; type: 'offer' | 'answer'; data: RTCSessionDescriptionInit }
   | { id: string; type: 'candidate'; data: RTCIceCandidateInit };
@@ -17,7 +11,7 @@ export type EndReason = 'completed' | 'declined' | 'cancelled' | 'disconnected' 
 export const historySaveError = 'The files arrived, but this transfer could not be saved to history.';
 
 export const endMessages: Record<Exclude<EndReason, 'completed'>, string> = {
-  declined: 'The receiver declined the transfer.',
+  declined: 'The other device declined the files.',
   cancelled: 'The transfer was cancelled.',
   disconnected: 'The other device disconnected.',
   expired: 'The transfer request expired.',

@@ -1,119 +1,112 @@
 'use client';
 
+// One direct WebRTC connection that stays open between two devices.
+// Each batch of files travels on its own data channel, so both directions can run together.
 import { useCallback, useEffect, useRef } from 'react';
 import type { SignalMessage } from '@/lib/transfer';
 
-type Role = 'sender' | 'receiver';
+const controlLabel = 'zapshare-control';
+const filePrefix = 'files:';
+
 type Callbacks = {
   sendSignal: (message: SignalMessage) => void;
-  onChannel: (id: string, channel: RTCDataChannel) => void;
-  onError: (id: string, error: unknown) => void;
+  onConnected: () => void;
+  onFileChannel: (transferId: string, channel: RTCDataChannel) => void;
+  onFailed: (message: string) => void;
 };
 
 type Peer = {
   id: string;
   connection: RTCPeerConnection;
   candidates: RTCIceCandidateInit[];
-  channel?: RTCDataChannel;
   timeout: ReturnType<typeof setTimeout>;
 };
 
-export function useWebRTC(role: Role, handlers: Callbacks) {
+export function useWebRTC(handlers: Callbacks) {
   const activePeer = useRef<Peer | null>(null);
   const callbacks = useRef(handlers);
 
   useEffect(() => {
     callbacks.current = handlers;
-  }, [handlers]);
+  });
 
   const close = useCallback(() => {
     const peer = activePeer.current;
     if (!peer) return;
     activePeer.current = null;
     clearTimeout(peer.timeout);
-    peer.channel?.close();
     peer.connection.close();
   }, []);
 
   useEffect(() => close, [close]);
 
-  function openPeer(id: string): Peer {
-    const existing = activePeer.current;
-    if (existing?.id === id) return existing;
-    close();
+  function fail(peer: Peer, message: string) {
+    if (activePeer.current === peer) callbacks.current.onFailed(message);
+  }
 
+  // The control channel only tells us the connection is open or has dropped.
+  function watchControl(peer: Peer, channel: RTCDataChannel) {
+    const opened = () => {
+      if (activePeer.current !== peer) return;
+      clearTimeout(peer.timeout);
+      callbacks.current.onConnected();
+    };
+    channel.addEventListener('close', () => fail(peer, 'The connection to the other device closed.'));
+    if (channel.readyState === 'open') opened();
+    else channel.addEventListener('open', opened, { once: true });
+  }
+
+  // Both devices call this once the connection is accepted. The initiator makes the offer.
+  async function open(id: string, initiator: boolean) {
+    close();
     const connection = new RTCPeerConnection({ iceServers: [] });
     const peer: Peer = {
       id,
       connection,
       candidates: [],
-      timeout: setTimeout(() => fail('The devices could not establish a local connection.'), 25_000),
+      timeout: setTimeout(() => fail(peer, 'The devices could not establish a local connection.'), 25_000),
     };
     activePeer.current = peer;
-
-    function fail(message: string) {
-      if (activePeer.current === peer) callbacks.current.onError(id, new Error(message));
-    }
-
-    function attachChannel(channel: RTCDataChannel) {
-      if (activePeer.current !== peer || peer.channel) {
-        channel.close();
-        return;
-      }
-      peer.channel = channel;
-      channel.binaryType = 'arraybuffer';
-      channel.addEventListener('open', () => clearTimeout(peer.timeout), { once: true });
-      channel.addEventListener('close', () => fail('The connection to the other device closed.'));
-      channel.addEventListener('error', () => fail('The file connection failed.'));
-      if (channel.readyState === 'open') clearTimeout(peer.timeout);
-      callbacks.current.onChannel(id, channel);
-    }
 
     connection.onicecandidate = ({ candidate }) => {
       if (!candidate || activePeer.current !== peer) return;
       try {
         callbacks.current.sendSignal({ id, type: 'candidate', data: candidate.toJSON() });
-      } catch (error) {
-        callbacks.current.onError(id, error);
+      } catch {
+        fail(peer, 'The local server is offline.');
       }
     };
     connection.oniceconnectionstatechange = () => {
-      if (connection.iceConnectionState === 'failed') {
-        fail('The devices could not establish a local connection.');
-      }
+      if (connection.iceConnectionState === 'failed') fail(peer, 'The connection to the other device failed.');
     };
     connection.ondatachannel = ({ channel }) => {
-      if (role === 'receiver' && channel.label === 'zapshare-files') attachChannel(channel);
-      else channel.close();
+      if (channel.label === controlLabel && !initiator) {
+        watchControl(peer, channel);
+      } else if (channel.label.startsWith(filePrefix)) {
+        channel.binaryType = 'arraybuffer';
+        callbacks.current.onFileChannel(channel.label.slice(filePrefix.length), channel);
+      } else {
+        channel.close();
+      }
     };
-    if (role === 'sender') {
-      attachChannel(connection.createDataChannel('zapshare-files', { ordered: true }));
-    }
-    return peer;
-  }
 
-  async function start(id: string) {
+    if (!initiator) return;
     try {
-      const peer = openPeer(id);
-      const { connection } = peer;
+      watchControl(peer, connection.createDataChannel(controlLabel));
       await connection.setLocalDescription(await connection.createOffer());
       if (activePeer.current === peer && connection.localDescription) {
-        callbacks.current.sendSignal({
-          id,
-          type: 'offer',
-          data: connection.localDescription.toJSON(),
-        });
+        callbacks.current.sendSignal({ id, type: 'offer', data: connection.localDescription.toJSON() });
       }
-    } catch (error) {
-      callbacks.current.onError(id, error);
+    } catch {
+      fail(peer, 'Could not start the connection.');
     }
   }
 
   async function handleSignal(message: SignalMessage) {
+    const peer = activePeer.current;
+    if (!peer || peer.id !== message.id) return;
+    const { connection, candidates } = peer;
     try {
-      const peer = openPeer(message.id);
-      const { connection, candidates } = peer;
-
       if (message.type === 'candidate') {
         if (connection.remoteDescription) await connection.addIceCandidate(message.data);
         else candidates.push(message.data);
@@ -128,17 +121,21 @@ export function useWebRTC(role: Role, handlers: Callbacks) {
       if (message.type === 'offer' && activePeer.current === peer) {
         await connection.setLocalDescription(await connection.createAnswer());
         if (activePeer.current === peer && connection.localDescription) {
-          callbacks.current.sendSignal({
-            id: message.id,
-            type: 'answer',
-            data: connection.localDescription.toJSON(),
-          });
+          callbacks.current.sendSignal({ id: message.id, type: 'answer', data: connection.localDescription.toJSON() });
         }
       }
-    } catch (error) {
-      callbacks.current.onError(message.id, error);
+    } catch {
+      fail(peer, 'Could not set up the connection.');
     }
   }
 
-  return { start, handleSignal, close };
+  function createFileChannel(transferId: string) {
+    const peer = activePeer.current;
+    if (!peer) throw new Error('You are not connected.');
+    const channel = peer.connection.createDataChannel(`${filePrefix}${transferId}`, { ordered: true });
+    channel.binaryType = 'arraybuffer';
+    return channel;
+  }
+
+  return { open, handleSignal, createFileChannel, close };
 }

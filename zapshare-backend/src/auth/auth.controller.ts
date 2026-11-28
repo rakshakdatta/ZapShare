@@ -7,6 +7,7 @@ import type { AuthService } from './auth.service';
 export function createAuthRouter(
   auth: AuthService,
   sessionEnded?: (id: string) => void,
+  renamed?: (id: string, name: string) => void,
 ) {
   const router = Router();
   const attempts = new Map<string, number>();
@@ -78,8 +79,30 @@ export function createAuthRouter(
   });
   router.get('/session', async (request, response) => {
     const { profile } = await auth.requireSession(request.headers.cookie);
-    const { name, username, email } = await auth.account(profile);
-    response.json({ name, username, email });
+    const { name, username, email, hasPhoto } = await auth.account(profile);
+    response.json({ name, username, email, hasPhoto });
+  });
+  router.patch('/account', async (request, response) => {
+    const { profile } = await auth.requireSession(request.headers.cookie);
+    const { id, name, username, email, hasPhoto } = await auth.updateAccount(
+      profile.id,
+      jsonObject(request.body),
+    );
+    renamed?.(id, name);
+    response.json({ name, username, email, hasPhoto });
+  });
+  router.post('/password', async (request, response) => {
+    rateLimit(request);
+    const { profile, session } = await auth.requireSession(
+      request.headers.cookie,
+    );
+    const ended = await auth.changePassword(
+      profile.id,
+      session.id,
+      jsonObject(request.body),
+    );
+    ended.forEach((id) => sessionEnded?.(id));
+    response.json({ changed: true });
   });
   router.post('/logout', async (request, response) => {
     await revokePrevious(request);

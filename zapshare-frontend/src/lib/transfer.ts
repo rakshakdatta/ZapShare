@@ -1,6 +1,12 @@
 export type FileInfo = { name: string; size: number };
 
-export type Receiver = { code: string; name: string; busy: boolean };
+export type Device = {
+  code: string;
+  name: string;
+  kind: 'phone' | 'computer';
+  guest: boolean;
+  busy: boolean;
+};
 
 export type SignalMessage =
   | { id: string; type: 'offer' | 'answer'; data: RTCSessionDescriptionInit }

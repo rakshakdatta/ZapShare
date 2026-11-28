@@ -48,17 +48,9 @@ describe('PeerLinks', () => {
       record,
     } as unknown as DeviceService);
 
-    gateway.register(
-      a,
-      { role: 'sender', name: 'Phone' },
-      profile('p1', 'Phone'),
-    );
-    gateway.register(stranger, { role: 'sender', name: 'Tablet' });
-    code = gateway.register(
-      b,
-      { role: 'receiver', name: 'Laptop' },
-      profile('p2', 'Laptop'),
-    ).code!;
+    gateway.register(a, {}, 'phone', profile('p1', 'Phone'));
+    gateway.register(stranger, { name: 'Tablet' }, 'phone');
+    code = gateway.register(b, {}, 'computer', profile('p2', 'Laptop')).code!;
   });
 
   afterEach(() => {
@@ -82,9 +74,6 @@ describe('PeerLinks', () => {
       { id },
     ]);
     expect(gateway.links.requestConnection(stranger, { code }).ok).toBe(false);
-    expect(
-      gateway.requestTransfer(stranger, { id: first, code, files }).ok,
-    ).toBe(false);
   });
 
   it('forwards WebRTC setup between the connected devices only', () => {
@@ -188,6 +177,36 @@ describe('PeerLinks', () => {
       { id, reason: 'disconnected' },
     ]);
     expect(gateway.links.requestConnection(a, { code }).ok).toBe(true);
+  });
+
+  it('saves history for a guest and an account, but not for two guests', async () => {
+    const guestHost = { id: 'guest-host' } as Socket;
+    const hostCode = gateway.register(
+      guestHost,
+      { name: 'Windows · Chrome' },
+      'computer',
+    ).code!;
+
+    for (const [client, id, saved] of [
+      [stranger, first, false],
+      [a, second, true],
+    ] as const) {
+      expect(
+        gateway.links.requestConnection(client, { code: hostCode }).ok,
+      ).toBe(true);
+      const link = last('incoming-connection')![2] as { id: string };
+      gateway.links.respondConnection(guestHost, { id: link.id, accept: true });
+      gateway.links.offerFiles(client, { id, files });
+      gateway.links.respondFiles(guestHost, { id, accepted: [0] });
+      await gateway.links.filesReceived(guestHost, { id });
+      expect(record).toHaveBeenCalledTimes(saved ? 1 : 0);
+      gateway.links.disconnect(client);
+    }
+    gateway.handleDisconnect(guestHost);
+  });
+
+  it('refuses a connection to your own code', () => {
+    expect(gateway.links.requestConnection(b, { code }).ok).toBe(false);
   });
 
   it('expires an unanswered request', () => {

@@ -1,81 +1,89 @@
 'use client';
 
-import { ArrowUpRight, Link2, X } from 'lucide-react';
-import { useState } from 'react';
-import FileDropZone from '@/components/FileDropZone';
-import TransferFileRow from '@/components/TransferFileRow';
+import { Laptop, Plus, Smartphone, User } from 'lucide-react';
+import { useId } from 'react';
+import { currentFile } from '@/components/TransferList';
 import type { PeerLink } from '@/hooks/usePeerLink';
-import { formatBytes, totalBytes } from '@/lib/transfer';
 
-// Shown to both devices while they are connected. Either one can send.
-export default function ConnectedPanel({ peer }: { peer: PeerLink }) {
-  const [files, setFiles] = useState<File[]>([]);
+export type NodeKind = { phone: boolean; guest: boolean };
+type Props = { peer: PeerLink; self: boolean; other: NodeKind };
+
+function Node({ label, phone, guest, color }: { label: string; color: string } & NodeKind) {
+  const Icon = guest ? User : phone ? Smartphone : Laptop;
+  return (
+    <div className="flex w-24 shrink-0 flex-col items-center gap-1.5 text-center text-sm">
+      <span className={`grid size-16 place-items-center rounded-full sm:size-20 ${color}`}>
+        <Icon size={28} aria-hidden="true" />
+      </span>
+      <span className="line-clamp-2 leading-tight wrap-anywhere">{label}</span>
+    </div>
+  );
+}
+
+// Both devices see this while connected. Either one can send.
+// `self` says whether this device is a guest.
+export default function ConnectedPanel({ peer, self, other }: Props) {
+  const inputId = useId();
   const { link } = peer;
   if (link.state !== 'connecting' && link.state !== 'connected') return null;
 
-  const sending = peer.transfers.some(({ direction, status }) =>
+  const connected = link.state === 'connected';
+  const running = peer.transfers.filter(({ status }) => status === 'active');
+  const outgoing = peer.transfers.some(({ direction, status }) =>
     direction === 'out' && status !== 'complete' && status !== 'failed',
   );
-  const fileCount = `${files.length} ${files.length === 1 ? 'file' : 'files'}`;
+  const moving = running[0];
+  const selfIsPhone = typeof navigator !== 'undefined' && /android|iphone|ipad|mobile/i.test(navigator.userAgent);
 
   return (
-    <>
-      <section className="transfer-panel flex flex-wrap items-center justify-between gap-3">
-        <p role="status" className="flex items-center gap-2 font-medium">
-          <Link2 size={18} className={link.state === 'connected' ? 'text-success' : 'text-warning'} aria-hidden="true" />
-          {link.state === 'connected' ? `Connected to ${link.name}` : `Connecting to ${link.name}…`}
+    <section className="space-y-5" aria-label="Connection">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p role="status" className={`flex items-center gap-2 text-sm font-medium ${connected ? 'text-success' : 'text-warning'}`}>
+          <span className="size-2 rounded-full bg-current" aria-hidden="true" />
+          {connected ? 'Connected' : 'Connecting…'}
         </p>
-        <button type="button" className="transfer-button transfer-button-secondary text-danger" onClick={peer.disconnect}>
+        <button type="button" className="transfer-button text-danger hover:bg-accent-surface" onClick={peer.disconnect}>
           Disconnect
         </button>
-      </section>
+      </div>
 
-      {link.state === 'connected' && (
-        <section className="transfer-panel" aria-labelledby="queued-files">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 id="queued-files" className="font-semibold">Send files</h2>
-            {files.length > 0 && (
-              <p className="text-xs text-muted" aria-live="polite">{fileCount} · {formatBytes(totalBytes(files))}</p>
-            )}
-          </div>
-          <FileDropZone onFilesSelected={(selection) => {
-            const added = Array.from(selection);
-            setFiles((previous) => [...previous, ...added]);
-          }}>
-            {files.length > 0 && (
-              <ul className="mt-2 max-h-64 divide-y divide-outline overflow-y-auto" aria-label="Selected files">
-                {files.map((file, index) => (
-                  <TransferFileRow file={file} key={`${file.name}-${file.lastModified}-${index}`}>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${file.name}`}
-                      className="transfer-button size-11 shrink-0 p-0 text-muted enabled:hover:bg-background"
-                      onClick={() => setFiles((previous) => previous.filter((_, position) => position !== index))}
-                    >
-                      <X size={16} aria-hidden="true" />
-                    </button>
-                  </TransferFileRow>
-                ))}
-              </ul>
-            )}
-          </FileDropZone>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-muted">{sending ? 'You can send more when the current files finish.' : ''}</p>
-            <button
-              type="button"
-              className="transfer-button transfer-button-primary"
-              disabled={sending || files.length === 0}
-              onClick={() => {
-                void peer.offerFiles(files);
-                setFiles([]);
-              }}
-            >
-              {files.length ? `Send ${fileCount}` : 'Send files'}
-              <ArrowUpRight size={16} aria-hidden="true" />
-            </button>
-          </div>
-        </section>
+      <div className="flex items-center gap-2 sm:gap-4">
+        <Node label="You" phone={selfIsPhone} guest={self} color="bg-accent-surface text-accent" />
+        <div className="relative min-w-0 flex-1 self-start pt-8 sm:pt-10">
+          <div className={`zap-link ${moving ? 'zap-link-active' : ''}`} style={{ animationDirection: moving?.direction === 'in' ? 'reverse' : 'normal' }} />
+          {moving && (
+            <p className="absolute top-8 left-1/2 max-w-full -translate-x-1/2 -translate-y-1/2 truncate rounded-full border border-outline bg-surface px-3 py-1 text-xs sm:top-10">
+              {running.length > 1 ? '⇄ Both ways' : `${currentFile(moving).name} ${moving.direction === 'out' ? '→' : '←'}`}
+            </p>
+          )}
+        </div>
+        <Node label={link.name} {...other} color="bg-[#cecbf6] text-[#26215c]" />
+      </div>
+
+      {connected && (
+        <div className="text-center">
+          <input
+            id={inputId}
+            type="file"
+            multiple
+            disabled={outgoing}
+            className="peer sr-only"
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = '';
+              if (files.length) void peer.offerFiles(files);
+            }}
+          />
+          <label
+            htmlFor={inputId}
+            className="transfer-button transfer-button-primary max-w-full cursor-pointer rounded-full px-6 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent peer-disabled:cursor-not-allowed peer-disabled:opacity-50"
+          >
+            <Plus size={18} aria-hidden="true" />
+            <span className="truncate">Send files to {link.name}</span>
+          </label>
+          {outgoing && <p className="mt-2 text-xs text-muted">You can send more when the current files finish.</p>}
+        </div>
       )}
-    </>
+    </section>
   );
 }

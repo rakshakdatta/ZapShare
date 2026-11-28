@@ -5,11 +5,12 @@ import {
   scrypt,
   timingSafeEqual,
 } from 'node:crypto';
-import { LessThanOrEqual, MoreThan, QueryFailedError } from 'typeorm';
+import { LessThanOrEqual, MoreThan, Not, QueryFailedError } from 'typeorm';
 import type { DataSource } from 'typeorm';
 import { DeviceProfile } from '../device/device.entity';
 import { HttpError, requiredText } from '../http';
 import { Account } from './account.entity';
+import { ProfilePhoto } from './photo.entity';
 import { AccountSession } from './session.entity';
 
 export const sessionCookie = 'zapshare_session';
@@ -46,6 +47,57 @@ function passwordValue(value: unknown) {
   return value;
 }
 
+function usernameValue(value: unknown) {
+  const username = requiredText(value, 'Username').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_.-]{2,31}$/.test(username)) {
+    throw new HttpError(
+      400,
+      'Use 3–32 letters, numbers, periods, hyphens, or underscores for the username.',
+    );
+  }
+  return username;
+}
+
+function isDuplicate(error: unknown) {
+  return (
+    error instanceof QueryFailedError &&
+    (error.driverError as { code?: string }).code === '23505'
+  );
+}
+
+async function hashPassword(password: string) {
+  const salt = randomBytes(16);
+  const hash = await derivePassword(password, salt);
+  return `${salt.toString('hex')}:${hash.toString('hex')}`;
+}
+
+async function passwordMatches(password: string, stored?: string) {
+  const [salt, hash] = stored?.split(':') ?? [];
+  const previous = hash ? Buffer.from(hash, 'hex') : dummyHash;
+  // Hash even without an account, so timing does not reveal which names exist.
+  const candidate = await derivePassword(
+    password,
+    salt ? Buffer.from(salt, 'hex') : dummySalt,
+  );
+  return (
+    previous.length === candidate.length &&
+    timingSafeEqual(previous, candidate) &&
+    Boolean(stored)
+  );
+}
+
+// The file's first bytes show its real type, whatever the request claims.
+function imageType(data: Buffer) {
+  if (data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a')
+    return 'image/png';
+  if (data.subarray(0, 3).toString('hex') === 'ffd8ff') return 'image/jpeg';
+  if (
+    data.toString('latin1', 0, 4) === 'RIFF' &&
+    data.toString('latin1', 8, 12) === 'WEBP'
+  )
+    return 'image/webp';
+}
+
 export function readSessionToken(cookie?: string) {
   return new RegExp(
     `(?:^|;\\s*)${sessionCookie}=([a-f0-9]{64})(?:;|$)`,
@@ -58,21 +110,14 @@ export type SignedInProfile = {
   name: string;
   username: string;
   email: string | null;
+  hasPhoto: boolean;
 };
 
 export class AuthService {
   constructor(private readonly source: DataSource) {}
 
   async signup(input: Record<string, unknown>) {
-    const username = requiredText(input.username, 'Username')
-      .trim()
-      .toLowerCase();
-    if (!/^[a-z0-9][a-z0-9_.-]{2,31}$/.test(username)) {
-      throw new HttpError(
-        400,
-        'Use 3–32 letters, numbers, periods, hyphens, or underscores for the username.',
-      );
-    }
+    const username = usernameValue(input.username);
     const email =
       input.email === undefined || input.email === ''
         ? null
@@ -83,8 +128,7 @@ export class AuthService {
     ) {
       throw new HttpError(400, 'Enter a valid email address.');
     }
-    const salt = randomBytes(16);
-    const hash = await derivePassword(passwordValue(input.password), salt);
+    const passwordHash = await hashPassword(passwordValue(input.password));
     try {
       return await this.source.transaction(async (manager) => {
         const legacy =
@@ -99,15 +143,12 @@ export class AuthService {
           profileId: profile.id,
           username,
           email,
-          passwordHash: `${salt.toString('hex')}:${hash.toString('hex')}`,
+          passwordHash,
         });
         return profile.id;
       });
     } catch (error) {
-      if (
-        error instanceof QueryFailedError &&
-        (error.driverError as { code?: string }).code === '23505'
-      ) {
+      if (isDuplicate(error)) {
         throw new HttpError(
           409,
           'That username, email, or former profile already has an account.',
@@ -134,17 +175,7 @@ export class AuthService {
           ? { email: identifier }
           : { username: identifier },
       );
-    const [salt, hash] = account?.passwordHash.split(':') ?? [];
-    const previous = hash ? Buffer.from(hash, 'hex') : dummyHash;
-    const candidate = await derivePassword(
-      password,
-      salt ? Buffer.from(salt, 'hex') : dummySalt,
-    );
-    if (
-      previous.length !== candidate.length ||
-      !timingSafeEqual(previous, candidate) ||
-      !account
-    ) {
+    if (!(await passwordMatches(password, account?.passwordHash)) || !account) {
       throw new HttpError(401, 'Email, username, or password is incorrect.');
     }
     return account.profileId;
@@ -186,7 +217,69 @@ export class AuthService {
     const { username, email } = await this.source
       .getRepository(Account)
       .findOneByOrFail({ profileId: profile.id });
-    return { ...profile, username, email };
+    const hasPhoto = await this.source
+      .getRepository(ProfilePhoto)
+      .existsBy({ profileId: profile.id });
+    return { ...profile, username, email, hasPhoto };
+  }
+
+  async updateAccount(profileId: string, input: Record<string, unknown>) {
+    const name = requiredText(input.name, 'Display name').trim();
+    if (name.length > 80) {
+      throw new HttpError(400, 'Display name must be 80 characters or fewer.');
+    }
+    const username = usernameValue(input.username);
+    try {
+      await this.source.transaction(async (manager) => {
+        await manager.update(Account, { profileId }, { username });
+        await manager.update(DeviceProfile, { id: profileId }, { name });
+      });
+    } catch (error) {
+      if (isDuplicate(error))
+        throw new HttpError(409, 'That username is already taken.');
+      throw error;
+    }
+    return this.account({ id: profileId, name });
+  }
+
+  // Returns the other sessions it ended, so their live connections can be closed.
+  async changePassword(
+    profileId: string,
+    sessionId: string,
+    input: Record<string, unknown>,
+  ) {
+    const accounts = this.source.getRepository(Account);
+    const account = await accounts.findOneByOrFail({ profileId });
+    const current =
+      typeof input.currentPassword === 'string' &&
+      input.currentPassword.length <= 128
+        ? input.currentPassword
+        : '';
+    if (!(await passwordMatches(current, account.passwordHash))) {
+      throw new HttpError(403, 'Your current password is incorrect.');
+    }
+    const passwordHash = await hashPassword(passwordValue(input.newPassword));
+    await accounts.update({ profileId }, { passwordHash });
+    const sessions = this.source.getRepository(AccountSession);
+    const others = await sessions.findBy({ profileId, id: Not(sessionId) });
+    await sessions.delete({ profileId, id: Not(sessionId) });
+    return others.map(({ id }) => id);
+  }
+
+  async savePhoto(profileId: string, data: unknown) {
+    const mime = Buffer.isBuffer(data) ? imageType(data) : undefined;
+    if (!mime) throw new HttpError(400, 'Choose a PNG, JPEG, or WebP image.');
+    await this.source
+      .getRepository(ProfilePhoto)
+      .upsert({ profileId, mime, data: data as Buffer }, ['profileId']);
+  }
+
+  photo(profileId: string) {
+    return this.source.getRepository(ProfilePhoto).findOneBy({ profileId });
+  }
+
+  async removePhoto(profileId: string) {
+    await this.source.getRepository(ProfilePhoto).delete({ profileId });
   }
 
   async revoke(cookie?: string) {

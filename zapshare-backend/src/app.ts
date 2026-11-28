@@ -61,7 +61,7 @@ export function createApp(
     }
     next();
   });
-  app.use('/auth', createAuthRouter(auth, onSessionEnded));
+  app.use('/auth', createAuthRouter(auth, onSessionEnded, onDeviceRenamed));
   app.use(
     '/device',
     createDeviceRouter(new DeviceService(dataSource), auth, onDeviceRenamed),

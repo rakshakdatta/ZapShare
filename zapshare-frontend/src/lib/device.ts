@@ -4,10 +4,11 @@ import type { FileInfo } from './transfer';
 export const sessionChangeKey = 'zapshare.session-change';
 const legacyProfileStorageKey = 'zapshare.profile-key';
 
-export type Profile = { name: string; username: string; email: string | null };
-export type Direction = 'sent' | 'received';
+export type Profile = { name: string; username: string; email: string | null; hasPhoto: boolean };
+export type Direction = 'all' | 'sent' | 'received';
 export type HistoryEntry = {
   id: string;
+  direction: 'sent' | 'received';
   otherName: string;
   files: FileInfo[];
   completedAt: string;
@@ -47,12 +48,40 @@ export function loadProfile() {
   return request<Profile>('/auth/session');
 }
 
-export function renameProfile(name: string) {
-  return request<{ name: string }>('/device/profile', 'PATCH', { name });
+export async function updateAccount(name: string, username: string) {
+  const profile = await request<Profile>('/auth/account', 'PATCH', { name, username });
+  notifySessionChange();
+  return profile;
 }
 
-export function loadHistory(direction: Direction, offset = 0) {
-  return request<HistoryPage>(`/device/history?direction=${direction}&offset=${offset}`);
+export async function changePassword(currentPassword: string, newPassword: string) {
+  await request('/auth/password', 'POST', { currentPassword, newPassword });
+}
+
+export function photoUrl(version: number) {
+  return `${getBackendUrl()}/device/photo?v=${version}`;
+}
+
+export async function uploadPhoto(image: Blob) {
+  const response = await fetch(`${getBackendUrl()}/device/photo`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': image.type },
+    body: image,
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({})) as { message?: string };
+    throw new ApiError(response.status, error.message ?? 'Could not upload that photo.');
+  }
+}
+
+export async function removePhoto() {
+  await request('/device/photo', 'DELETE');
+}
+
+export function loadHistory(direction: Direction, search = '', offset = 0) {
+  const query = new URLSearchParams({ direction, search, offset: String(offset) });
+  return request<HistoryPage>(`/device/history?${query}`);
 }
 
 export async function logIn(identifier: string, password: string) {

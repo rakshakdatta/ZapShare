@@ -48,8 +48,7 @@ export class PeerLinks {
   constructor(
     private readonly server: Server,
     private readonly peers: Map<string, Peer>,
-    private readonly receiversByCode: Map<string, string>,
-    private readonly isBusy: (socketId: string) => boolean,
+    private readonly socketsByCode: Map<string, string>,
     private readonly onChange: () => void,
     private readonly devices?: DeviceService,
   ) {}
@@ -95,12 +94,13 @@ export class PeerLinks {
 
   requestConnection(client: Socket, data: { code: string }): Reply {
     const requester = this.peers.get(client.id);
-    if (requester?.role !== 'sender' || typeof data?.code !== 'string') {
+    if (!requester || typeof data?.code !== 'string') {
       return failed('Invalid connection request.');
     }
-    const host = this.receiversByCode.get(data.code);
+    const host = this.socketsByCode.get(data.code);
     if (!host) return failed('That device is offline or the code has changed.');
-    if (this.isBusy(client.id) || this.isBusy(host)) {
+    if (host === client.id) return failed('That is your own code.');
+    if (this.has(client.id) || this.has(host)) {
       return failed('One of the devices is busy.');
     }
 
@@ -269,7 +269,8 @@ export class PeerLinks {
 
     const { sender, receiver } = transfer;
     let historySaved: boolean | undefined;
-    if (this.devices && sender.deviceId && receiver.deviceId) {
+    // History belongs to accounts, so two guests leave nothing behind.
+    if (this.devices && !(sender.guest && receiver.guest)) {
       try {
         await this.devices.record({
           id: randomUUID(),

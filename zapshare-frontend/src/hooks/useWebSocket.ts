@@ -1,19 +1,17 @@
 'use client';
 
 // The live connection to the backend. It carries control messages only, never file bytes.
-import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { getBackendUrl } from '@/lib/backend-url';
-import type { EndReason, FileInfo, Receiver, SignalMessage } from '@/lib/transfer';
+import type { Device, EndReason, FileInfo, SignalMessage } from '@/lib/transfer';
 
-export type Role = 'sender' | 'receiver';
 type Reply = { ok: true; code?: string } | { ok: false; error: string };
 type Acknowledge = (reply: Reply) => void;
 type Ended = { id: string; reason: EndReason; historySaved?: boolean };
 
 type ServerEvents = {
-  receivers: (receivers: Receiver[]) => void;
+  devices: (devices: Device[]) => void;
   'incoming-connection': (request: { id: string; name: string }) => void;
   'connection-accepted': (connection: { id: string }) => void;
   'connection-ended': (connection: Ended) => void;
@@ -24,7 +22,7 @@ type ServerEvents = {
 };
 
 type ClientEvents = {
-  register: (registration: { role: Role }, acknowledge: Acknowledge) => void;
+  register: (registration: { name: string }, acknowledge: Acknowledge) => void;
   'request-connection': (request: { code: string }, acknowledge: Acknowledge) => void;
   'respond-connection': (response: { id: string; accept: boolean }, acknowledge: Acknowledge) => void;
   'connection-signal': (message: SignalMessage) => void;
@@ -44,6 +42,8 @@ type Handlers = {
   onFilesResponse: ServerEvents['files-response'];
   onFilesEnded: ServerEvents['files-ended'];
   onOffline: () => void;
+  // The server ended this socket because the account session ended.
+  onSessionEnded: () => void;
 };
 
 type SignalingSocket = Socket<ServerEvents, ClientEvents>;
@@ -53,19 +53,29 @@ function checkReply(reply: Reply) {
   return reply;
 }
 
-export function useWebSocket(role: Role, handlers: Handlers) {
-  const router = useRouter();
+// `name` is empty until the page knows what to call this device.
+export function useWebSocket(name: string, handlers: Handlers) {
+  const nameRef = useRef(name);
+  const ready = name !== '';
   const socketRef = useRef<SignalingSocket | null>(null);
   const callbacks = useRef(handlers);
   const [status, setStatus] = useState<'connecting' | 'ready' | 'offline'>('connecting');
   const [code, setCode] = useState<string>();
-  const [receivers, setReceivers] = useState<Receiver[]>([]);
+  const [devices, setDevices] = useState<Device[]>([]);
 
   useEffect(() => {
     callbacks.current = handlers;
   });
 
+  // Registering again renames the device without dropping its connection.
   useEffect(() => {
+    nameRef.current = name;
+    const socket = socketRef.current;
+    if (name && socket?.connected) socket.emit('register', { name }, () => {});
+  }, [name]);
+
+  useEffect(() => {
+    if (!ready) return;
     const socket: SignalingSocket = io(getBackendUrl(), {
       autoConnect: false,
       transports: ['websocket'],
@@ -76,7 +86,7 @@ export function useWebSocket(role: Role, handlers: Handlers) {
     socket.on('connect', async () => {
       const connectionId = socket.id;
       try {
-        const reply = checkReply(await socket.timeout(5000).emitWithAck('register', { role }));
+        const reply = checkReply(await socket.timeout(5000).emitWithAck('register', { name: nameRef.current }));
         if (!socket.connected || socket.id !== connectionId || socketRef.current !== socket) return;
         setCode(reply.code);
         setStatus('ready');
@@ -84,18 +94,19 @@ export function useWebSocket(role: Role, handlers: Handlers) {
         if (socket.connected && socket.id === connectionId) setStatus('offline');
       }
     });
-    socket.on('connect_error', (error) => {
-      setStatus('offline');
-      if (error.message === 'Sign in to ZapShare.') router.replace('/sign-in');
-    });
+    socket.on('connect_error', () => setStatus('offline'));
     socket.on('disconnect', (reason) => {
       setStatus('offline');
       setCode(undefined);
-      setReceivers([]);
+      setDevices([]);
       callbacks.current.onOffline();
-      if (reason === 'io server disconnect') router.replace('/sign-in');
+      // Signed out or expired: come back as a guest.
+      if (reason === 'io server disconnect') {
+        callbacks.current.onSessionEnded();
+        socket.connect();
+      }
     });
-    socket.on('receivers', setReceivers);
+    socket.on('devices', setDevices);
     socket.on('incoming-connection', (event) => callbacks.current.onConnectionRequest(event));
     socket.on('connection-accepted', (event) => callbacks.current.onConnectionAccepted(event));
     socket.on('connection-ended', (event) => callbacks.current.onConnectionEnded(event));
@@ -110,7 +121,7 @@ export function useWebSocket(role: Role, handlers: Handlers) {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [role, router]);
+  }, [ready]);
 
   function connectedSocket() {
     const socket = socketRef.current;
@@ -121,7 +132,7 @@ export function useWebSocket(role: Role, handlers: Handlers) {
   return {
     status,
     code,
-    receivers,
+    devices,
     async requestConnection(code: string) {
       checkReply(await connectedSocket().timeout(5000).emitWithAck('request-connection', { code }));
     },

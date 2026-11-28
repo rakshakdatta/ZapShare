@@ -5,7 +5,6 @@ import { useEffect, useRef, useState } from 'react';
 import { v4 as uuid } from 'uuid';
 import { useWebRTC } from '@/hooks/useWebRTC';
 import { useWebSocket } from '@/hooks/useWebSocket';
-import type { Role } from '@/hooks/useWebSocket';
 import { receiveFiles, sendFiles } from '@/lib/file-transfer';
 import { endMessages, historySaveError, totalBytes } from '@/lib/transfer';
 import type { FileInfo } from '@/lib/transfer';
@@ -16,7 +15,7 @@ export type Link =
   | { state: 'incoming'; id: string; name: string }
   | { state: 'connecting' | 'connected'; id: string; name: string };
 
-export type ReceivedFile = { name: string; size: number; url?: string };
+export type ReceivedFile = { name: string; size: number; url?: string; downloaded?: boolean };
 
 export type Transfer = {
   id: string;
@@ -26,6 +25,8 @@ export type Transfer = {
   files: FileInfo[];
   bytes: number;
   received: ReceivedFile[];
+  // When the bytes started moving, for the time-left estimate.
+  startedAt?: number;
   note?: string;
 };
 
@@ -46,7 +47,7 @@ function bytesBefore(files: FileInfo[], index: number) {
   return totalBytes(files.slice(0, index));
 }
 
-export function usePeerLink(role: Role) {
+export function usePeerLink(name: string, onSessionEnded: () => void) {
   const [link, setLinkState] = useState<Link>({ state: 'idle' });
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [notice, setNotice] = useState('');
@@ -101,7 +102,7 @@ export function usePeerLink(role: Role) {
 
   function endLink(message: string) {
     for (const [id, job] of jobs.current) {
-      if (job.done) settle(id, true, historySaveError);
+      if (job.done) settle(id, true);
       else settle(id, false, endMessages.disconnected);
     }
     rtc.close();
@@ -143,7 +144,7 @@ export function usePeerLink(role: Role) {
           try {
             socket.filesReceived(id);
           } catch {
-            settle(id, true, historySaveError);
+            settle(id, true);
           }
         },
         onError: (error) => failTransfer(id, error),
@@ -171,7 +172,8 @@ export function usePeerLink(role: Role) {
     }
   }
 
-  const socket = useWebSocket(role, {
+  const socket = useWebSocket(name, {
+    onSessionEnded,
     onConnectionRequest({ id, name }) {
       setNotice('');
       setLink({ state: 'incoming', id, name });
@@ -204,15 +206,18 @@ export function usePeerLink(role: Role) {
       const files = accepted.map((index) => job.source![index]);
       job.accepted = true;
       job.files = files;
-      update(id, () => ({ status: 'active', files: files.map(({ name, size }) => ({ name, size })) }));
+      update(id, () => ({
+        status: 'active',
+        startedAt: Date.now(),
+        files: files.map(({ name, size }) => ({ name, size })),
+      }));
       void sendOn(id, job, files);
     },
     onFilesEnded({ id, reason, historySaved }) {
       const job = jobs.current.get(id);
       if (!job) return;
       if (reason === 'completed' || job.done) {
-        const saved = reason === 'completed' && historySaved !== false;
-        settle(id, true, saved ? undefined : historySaveError);
+        settle(id, true, historySaved === false ? historySaveError : undefined);
       } else {
         settle(id, false, endMessages[reason]);
       }
@@ -225,7 +230,8 @@ export function usePeerLink(role: Role) {
   return {
     status: socket.status,
     code: socket.code,
-    receivers: socket.receivers,
+    // Everyone else online. This device is left out.
+    devices: socket.devices.filter((device) => device.code !== socket.code),
     link,
     transfers,
     notice,
@@ -277,13 +283,20 @@ export function usePeerLink(role: Role) {
         job.accepted = true;
         job.directory = directory;
         job.files = indexes.map((index) => job.files[index]);
-        update(id, () => ({ status: 'active', files: job.files }));
+        update(id, () => ({ status: 'active', startedAt: Date.now(), files: job.files }));
       }
       try {
         await socket.respondFiles(id, indexes);
       } catch (error) {
         failTransfer(id, error);
       }
+    },
+    markDownloaded(id: string, index: number) {
+      update(id, (transfer) => ({
+        received: transfer.received.map((file, position) =>
+          position === index ? { ...file, downloaded: true } : file,
+        ),
+      }));
     },
     cancelFiles(id: string) {
       failTransfer(id, new Error(endMessages.cancelled));

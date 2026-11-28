@@ -1,19 +1,22 @@
 'use client';
 
-import { Download, FolderDown } from 'lucide-react';
+import { Check, CircleCheck, Download, FolderDown, X } from 'lucide-react';
 import { useState } from 'react';
 import ProgressBar from '@/components/ProgressBar';
-import TransferFileRow from '@/components/TransferFileRow';
+import TransferFileRow, { FileIcon } from '@/components/TransferFileRow';
 import type { PeerLink, Transfer } from '@/hooks/usePeerLink';
 import { folderPicker } from '@/lib/file-transfer';
 import { formatBytes, totalBytes } from '@/lib/transfer';
 
-// Files the other device wants to send. The user picks which ones to take.
-function Offer({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
+const count = (files: number) => `${files} ${files === 1 ? 'file' : 'files'}`;
+
+// Files the other device wants to send. Tapping a row selects or clears it.
+function Offer({ transfer, peer, from }: { transfer: Transfer; peer: PeerLink; from: string }) {
   const [chosen, setChosen] = useState(() => new Set(transfer.files.map((_, index) => index)));
   const [error, setError] = useState('');
   const canPickFolder = typeof folderPicker() === 'function';
   const size = totalBytes(transfer.files.filter((_, index) => chosen.has(index)));
+  const all = chosen.size === transfer.files.length;
 
   function toggle(index: number) {
     setChosen((previous) => {
@@ -31,136 +34,212 @@ function Offer({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
       await peer.respondFiles(transfer.id, [...chosen], directory);
     } catch (failure) {
       if (!(failure instanceof DOMException && failure.name === 'AbortError')) {
-        setError('Could not open that folder. Try another folder or accept as a download.');
+        setError('Could not open that folder. Try another folder or receive as downloads.');
       }
     }
   }
 
   return (
-    <article className="transfer-panel">
-      <h3 className="font-semibold">Incoming files</h3>
-      <p className="mt-1 text-sm text-muted">
-        {chosen.size} of {transfer.files.length} selected · {formatBytes(size)}
-      </p>
-      <ul className="mt-2 max-h-64 divide-y divide-outline overflow-y-auto">
-        {transfer.files.map((file, index) => (
-          <TransferFileRow key={index} file={file}>
-            <input
-              type="checkbox"
-              className="size-5 shrink-0 accent-accent"
-              checked={chosen.has(index)}
-              onChange={() => toggle(index)}
-              aria-label={`Receive ${file.name}`}
-            />
-          </TransferFileRow>
-        ))}
-      </ul>
-      {error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}
-      <div className="mt-3 flex flex-wrap gap-2">
+    <article className="transfer-panel overflow-hidden border-accent p-0 sm:p-0">
+      <div className="flex items-start justify-between gap-3 p-4">
+        <div>
+          <h3 className="font-semibold wrap-anywhere">{from} is sending {count(transfer.files.length)}</h3>
+          <p className="mt-0.5 text-xs text-muted">{chosen.size} selected · {formatBytes(size)}</p>
+        </div>
         <button
           type="button"
-          className="transfer-button transfer-button-primary"
+          className="transfer-link min-h-11 shrink-0"
+          onClick={() => setChosen(new Set(all ? [] : transfer.files.map((_, index) => index)))}
+        >
+          {all ? 'Select none' : 'Select all'}
+        </button>
+      </div>
+      <ul className="max-h-72 overflow-y-auto">
+        {transfer.files.map((file, index) => {
+          const selected = chosen.has(index);
+          return (
+            <li key={index}>
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={selected}
+                onClick={() => toggle(index)}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm hover:bg-accent-surface/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent aria-checked:bg-accent-surface"
+              >
+                <FileIcon name={file.name} />
+                <span className="min-w-0 flex-1">
+                  <span className="block wrap-anywhere">{file.name}</span>
+                  <span className="block text-xs text-muted">{formatBytes(file.size)}</span>
+                </span>
+                <span className={`grid size-6 shrink-0 place-items-center rounded-full ${selected ? 'bg-accent text-accent-ink' : 'border-2 border-outline'}`}>
+                  {selected && <Check size={15} aria-hidden="true" />}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {error && <p role="alert" className="px-4 pt-2 text-sm text-danger">{error}</p>}
+      <div className="flex flex-wrap gap-2 p-4">
+        <button type="button" className="transfer-button transfer-button-secondary rounded-full" onClick={() => void peer.respondFiles(transfer.id, [])}>
+          Decline
+        </button>
+        {canPickFolder && (
+          <button type="button" className="transfer-button transfer-button-secondary rounded-full" disabled={chosen.size === 0} onClick={() => void saveToFolder()}>
+            <FolderDown size={16} aria-hidden="true" /> Save to folder
+          </button>
+        )}
+        <button
+          type="button"
+          className="transfer-button transfer-button-primary flex-1 rounded-full"
           disabled={chosen.size === 0}
           onClick={() => void peer.respondFiles(transfer.id, [...chosen])}
         >
-          Accept selected
-        </button>
-        {canPickFolder && (
-          <button
-            type="button"
-            className="transfer-button transfer-button-secondary"
-            disabled={chosen.size === 0}
-            onClick={() => void saveToFolder()}
-          >
-            <FolderDown size={16} aria-hidden="true" />
-            Save to folder
-          </button>
-        )}
-        <button
-          type="button"
-          className="transfer-button transfer-button-secondary"
-          onClick={() => void peer.respondFiles(transfer.id, [])}
-        >
-          Decline all
+          Receive {count(chosen.size)}
         </button>
       </div>
     </article>
   );
 }
 
-const statusLabels = {
-  out: { offered: 'Waiting for the other device to accept…', active: 'Sending…', confirming: 'Finishing…', complete: 'Sent', failed: 'Not sent' },
-  in: { offered: 'Waiting for your answer', active: 'Receiving…', confirming: 'Finishing…', complete: 'Received', failed: 'Not received' },
-};
+function timeLeft(transfer: Transfer, size: number) {
+  if (!transfer.startedAt || transfer.bytes <= 0) return '';
+  const speed = transfer.bytes / Math.max(1, Date.now() - transfer.startedAt);
+  const seconds = Math.ceil((size - transfer.bytes) / speed / 1000);
+  if (seconds <= 0) return '';
+  return seconds < 60 ? ` · ${seconds} s left` : ` · ${Math.ceil(seconds / 60)} min left`;
+}
 
-function Item({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
+// The file being moved right now, judged by how many bytes have gone.
+export function currentFile(transfer: Transfer) {
+  let end = 0;
+  return transfer.files.find((file) => (end += file.size) > transfer.bytes) ?? transfer.files.at(-1)!;
+}
+
+function Running({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
   const size = totalBytes(transfer.files);
-  const running = transfer.status === 'offered' || transfer.status === 'active';
-  const progress = transfer.status === 'complete' ? 100 : size ? (transfer.bytes / size) * 100 : 0;
-  // Incoming files get a download link as each one arrives.
-  const showReceived = transfer.direction === 'in' && transfer.received.length > 0;
+  const progress = size ? (transfer.bytes / size) * 100 : 0;
+  const file = currentFile(transfer);
+  const sending = transfer.direction === 'out';
+  const status = transfer.status === 'offered'
+    ? 'Waiting for the other device to accept…'
+    : transfer.status === 'confirming'
+      ? 'Finishing…'
+      : `${sending ? 'Sending' : 'Receiving'} ${Math.floor(progress)}%${timeLeft(transfer, size)}`;
 
   return (
     <article className="transfer-panel space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p role="status" className={`font-medium ${transfer.status === 'complete' ? 'text-success' : ''}`}>
-            {statusLabels[transfer.direction][transfer.status]}
+      <div className="flex items-center gap-3">
+        <FileIcon name={file.name} />
+        <div className="min-w-0 flex-1 text-sm">
+          <p className="wrap-anywhere">
+            {file.name}
+            {transfer.files.length > 1 && <span className="text-muted"> · {count(transfer.files.length)}</span>}
           </p>
-          <p className="mt-0.5 text-xs text-muted">{formatBytes(transfer.bytes)} of {formatBytes(size)}</p>
+          <p role="status" className="text-xs text-muted">{status}</p>
         </div>
-        {running && (
-          <button type="button" className="transfer-button transfer-button-secondary" onClick={() => peer.cancelFiles(transfer.id)}>
-            Cancel
+        {transfer.status !== 'confirming' && (
+          <button type="button" aria-label="Cancel transfer" className="transfer-button size-11 shrink-0 rounded-full p-0 hover:bg-accent-surface" onClick={() => peer.cancelFiles(transfer.id)}>
+            <X size={18} aria-hidden="true" />
           </button>
         )}
       </div>
-      {transfer.status !== 'failed' && <ProgressBar progress={progress} />}
-      {transfer.note && <p role="alert" className="text-sm text-danger">{transfer.note}</p>}
-      <ul className="max-h-64 divide-y divide-outline overflow-y-auto">
-        {showReceived
-          ? transfer.received.map((file, index) => (
-            <TransferFileRow key={index} file={file}>
-              {file.url ? (
-                <a
-                  className="transfer-link inline-flex min-h-11 shrink-0 items-center gap-1.5"
-                  href={file.url}
-                  download={file.name}
-                  aria-label={`Download ${file.name}`}
-                >
-                  <Download size={16} aria-hidden="true" />
-                  Download
-                </a>
-              ) : (
-                <span className="shrink-0 text-xs text-success">Saved</span>
-              )}
-            </TransferFileRow>
-          ))
-          : transfer.files.map((file, index) => <TransferFileRow key={index} file={file} />)}
+      {transfer.status !== 'offered' && <ProgressBar progress={progress} />}
+    </article>
+  );
+}
+
+function Received({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
+  const downloadable = transfer.received.filter((file) => file.url);
+
+  function downloadAll() {
+    transfer.received.forEach((file, index) => {
+      if (!file.url) return;
+      const link = document.createElement('a');
+      link.href = file.url;
+      link.download = file.name;
+      link.click();
+      peer.markDownloaded(transfer.id, index);
+    });
+  }
+
+  return (
+    <article className="transfer-panel">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className={`flex items-center gap-2 font-semibold ${transfer.status === 'complete' ? 'text-success' : ''}`}>
+          {transfer.status === 'complete' && <CircleCheck size={18} aria-hidden="true" />}
+          {count(transfer.received.length)} received
+        </h3>
+        {downloadable.length > 1 && (
+          <button type="button" className="transfer-button transfer-button-secondary rounded-full" onClick={downloadAll}>
+            Download all
+          </button>
+        )}
+      </div>
+      {transfer.note && <p role="alert" className="mt-1 text-sm text-danger">{transfer.note}</p>}
+      <ul className="mt-1 max-h-72 divide-y divide-outline overflow-y-auto">
+        {transfer.received.map((file, index) => (
+          <TransferFileRow key={index} file={file} detail={file.downloaded ? 'Downloaded' : file.url ? undefined : 'Saved to folder'}>
+            {file.url ? (
+              <a
+                href={file.url}
+                download={file.name}
+                aria-label={`Download ${file.name}`}
+                onClick={() => peer.markDownloaded(transfer.id, index)}
+                className={`grid size-11 shrink-0 place-items-center rounded-full focus-visible:outline-2 focus-visible:outline-accent ${file.downloaded ? 'bg-success/20 text-success' : 'bg-accent-surface text-accent hover:bg-accent hover:text-accent-ink'}`}
+              >
+                {file.downloaded ? <Check size={18} aria-hidden="true" /> : <Download size={18} aria-hidden="true" />}
+              </a>
+            ) : (
+              <Check size={18} className="shrink-0 text-success" aria-hidden="true" />
+            )}
+          </TransferFileRow>
+        ))}
       </ul>
     </article>
   );
 }
 
-export default function TransferList({ peer }: { peer: PeerLink }) {
+function Finished({ transfer }: { transfer: Transfer }) {
+  const sent = transfer.status === 'complete';
+  return (
+    <article className="transfer-panel">
+      <h3 className={`flex items-center gap-2 font-semibold ${sent ? 'text-success' : ''}`}>
+        {sent && <CircleCheck size={18} aria-hidden="true" />}
+        {sent ? `${count(transfer.files.length)} sent` : transfer.direction === 'out' ? 'Not sent' : 'Not received'}
+      </h3>
+      {transfer.note && <p role="alert" className="mt-1 text-sm text-danger">{transfer.note}</p>}
+      <ul className="mt-1 max-h-72 divide-y divide-outline overflow-y-auto">
+        {transfer.files.map((file, index) => <TransferFileRow key={index} file={file} />)}
+      </ul>
+    </article>
+  );
+}
+
+export default function TransferList({ peer, from }: { peer: PeerLink; from: string }) {
   if (peer.transfers.length === 0) return null;
   const finished = peer.transfers.some(({ status }) => status === 'complete' || status === 'failed');
 
   return (
-    <section className="space-y-3" aria-label="Transfers">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="font-semibold">Transfers</h2>
-        {finished && (
-          <button type="button" className="transfer-link min-h-11" onClick={peer.clearFinished}>
-            Clear finished
-          </button>
-        )}
-      </div>
-      {peer.transfers.map((transfer) =>
-        transfer.direction === 'in' && transfer.status === 'offered'
-          ? <Offer key={transfer.id} transfer={transfer} peer={peer} />
-          : <Item key={transfer.id} transfer={transfer} peer={peer} />,
+    <section className="mx-auto w-full max-w-[460px] space-y-3" aria-label="Transfers">
+      {finished && (
+        <div className="text-right">
+          <button type="button" className="transfer-link min-h-11" onClick={peer.clearFinished}>Clear finished</button>
+        </div>
       )}
+      {peer.transfers.map((transfer) => {
+        const incoming = transfer.direction === 'in';
+        if (incoming && transfer.status === 'offered') return <Offer key={transfer.id} transfer={transfer} peer={peer} from={from} />;
+        const done = transfer.status === 'complete' || transfer.status === 'failed';
+        return (
+          <div key={transfer.id} className="space-y-3">
+            {!done && <Running transfer={transfer} peer={peer} />}
+            {incoming && transfer.received.length > 0 && <Received transfer={transfer} peer={peer} />}
+            {done && !(incoming && transfer.received.length > 0) && <Finished transfer={transfer} />}
+            {incoming && transfer.status === 'failed' && transfer.received.length > 0 && <Finished transfer={{ ...transfer, files: transfer.files.slice(transfer.received.length) }} />}
+          </div>
+        );
+      })}
     </section>
   );
 }

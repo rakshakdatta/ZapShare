@@ -7,6 +7,7 @@ import type { Express } from 'express';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { createApp } from '../src/app';
+import { Account } from '../src/auth/account.entity';
 import { createDataSource } from '../src/database/data-source';
 import { importSqlite } from '../src/database/import-sqlite';
 import { DeviceProfile } from '../src/device/device.entity';
@@ -115,6 +116,7 @@ describe('ZapShare Express API with PostgreSQL', () => {
       name: 'office.laptop',
       username: 'office.laptop',
       email: 'office@example.test',
+      hasPhoto: false,
     });
     await client
       .patch('/device/profile')
@@ -193,6 +195,108 @@ describe('ZapShare Express API with PostgreSQL', () => {
       .get('/device/history?direction=sent')
       .set('Authorization', 'Bearer ' + legacy)
       .expect(401);
+  });
+
+  it('edits the account, changes the password, and stores a photo', async () => {
+    const client = request.agent(app);
+    const otherSession = request.agent(app);
+    const password = 'first password';
+    await client
+      .post('/auth/signup')
+      .send({ username: 'editor', password })
+      .expect(201);
+    await request(app)
+      .post('/auth/signup')
+      .send({ username: 'taken', password })
+      .expect(201);
+    await otherSession
+      .post('/auth/login')
+      .send({ identifier: 'editor', password })
+      .expect(200);
+
+    await client
+      .patch('/auth/account')
+      .send({ name: 'Editor', username: 'taken' })
+      .expect(409);
+    await client
+      .patch('/auth/account')
+      .send({ name: 'Editor', username: 'renamed' })
+      .expect(200, {
+        name: 'Editor',
+        username: 'renamed',
+        email: null,
+        hasPhoto: false,
+      });
+
+    await client
+      .post('/auth/password')
+      .send({ currentPassword: 'wrong one', newPassword: 'second password' })
+      .expect(403);
+    await client
+      .post('/auth/password')
+      .send({ currentPassword: password, newPassword: 'second password' })
+      .expect(200);
+    // The session that made the change stays; every other one ends.
+    await client.get('/auth/session').expect(200);
+    await otherSession.get('/auth/session').expect(401);
+
+    const png = Buffer.from('89504e470d0a1a0a0000', 'hex');
+    await client
+      .put('/device/photo')
+      .set('Content-Type', 'image/png')
+      .send(Buffer.from('<svg onload=alert(1)>'))
+      .expect(400);
+    await client
+      .put('/device/photo')
+      .set('Content-Type', 'image/png')
+      .send(png)
+      .expect(200);
+    const stored = await client.get('/device/photo').expect(200);
+    expect(stored.headers['content-type']).toContain('image/png');
+    expect(stored.body).toEqual(png);
+    await client.delete('/device/photo').expect(200);
+    await client.get('/device/photo').expect(404);
+  });
+
+  it('lists all history and searches file names literally', async () => {
+    if (!dataSource) throw new Error('Test database did not initialize.');
+    const client = request.agent(app);
+    await client
+      .post('/auth/signup')
+      .send({ username: 'searcher', password: 'search password' })
+      .expect(201);
+    const account = await dataSource
+      .getRepository(Account)
+      .findOneByOrFail({ username: 'searcher' });
+    const entry = (name: string, sent: boolean) => ({
+      id: randomUUID(),
+      senderId: sent ? account.profileId : 'guest:other',
+      receiverId: sent ? 'guest:other' : account.profileId,
+      senderName: 'A',
+      receiverName: 'B',
+      files: [{ name, size: 1 }],
+      completedAt: new Date(),
+    });
+    await dataSource
+      .getRepository(FileTransferHistory)
+      .insert([entry('Report_1.pdf', true), entry('holiday.jpg', false)]);
+
+    const names = async (query: string) => {
+      const page = await client.get(`/device/history?${query}`).expect(200);
+      const body = page.body as { items: { files: { name: string }[] }[] };
+      return body.items.map((item) => item.files[0].name).sort();
+    };
+    expect(await names('direction=all')).toEqual([
+      'Report_1.pdf',
+      'holiday.jpg',
+    ]);
+    expect(await names('direction=all&search=report')).toEqual([
+      'Report_1.pdf',
+    ]);
+    expect(await names('direction=received&search=report')).toEqual([]);
+    // % and _ are not wildcards, and the JSON keys are not searched.
+    expect(await names('direction=all&search=%25')).toEqual([]);
+    expect(await names('direction=all&search=name')).toEqual([]);
   });
 
   it('stores and returns transfer sizes larger than a 32-bit integer', async () => {

@@ -2,11 +2,12 @@ import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import type { Socket } from 'socket.io';
 import { createApp } from './app';
-import { AuthService, signInRequired } from './auth/auth.service';
+import { AuthService } from './auth/auth.service';
 import { createDataSource, databaseUrl } from './database/data-source';
 import { DeviceService } from './device/device.service';
 import { allowsWebOrigin } from './http';
 import { SignalingGateway } from './websocket/signaling/signaling.gateway';
+import { deviceKind } from './websocket/signaling/signaling.types';
 
 const sessionRoom = (id: string) => `account-session:${id}`;
 
@@ -45,34 +46,33 @@ async function main(): Promise<void> {
     Socket,
     NonNullable<Awaited<ReturnType<AuthService['session']>>>
   >();
+  // Signing in is optional. A device without a valid session connects as a guest.
   io.use((socket, next) => {
     void auth
       .session(socket.request.headers.cookie)
       .then((active) => {
-        if (!active) {
-          next(new Error(signInRequired));
-          return;
-        }
-        connections.set(socket, active);
+        if (active) connections.set(socket, active);
         next();
       })
       .catch(() => next(new Error('Could not check the account session.')));
   });
   io.on('connection', (socket) => {
     const active = connections.get(socket);
-    if (!active) {
-      socket.disconnect(true);
-      return;
+    if (active) {
+      void socket.join(sessionRoom(active.session.id));
+      const expiry = setTimeout(
+        () => {
+          socket.disconnect(true);
+        },
+        Math.max(0, active.session.expiresAt.getTime() - Date.now()),
+      );
+      socket.once('disconnect', () => clearTimeout(expiry));
     }
-    void socket.join(sessionRoom(active.session.id));
-    const expiry = setTimeout(
-      () => {
-        socket.disconnect(true);
-      },
-      Math.max(0, active.session.expiresAt.getTime() - Date.now()),
+    signaling.attach(
+      socket,
+      deviceKind(socket.request.headers['user-agent']),
+      active?.profile,
     );
-    socket.once('disconnect', () => clearTimeout(expiry));
-    signaling.attach(socket, active.profile);
   });
 
   async function closeServices() {

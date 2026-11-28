@@ -1,74 +1,155 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import TransferShell from '@/components/TransferShell';
-import { loadProfile, renameProfile } from '@/lib/device';
-import type { Profile } from '@/lib/device';
+import { Camera } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { useEffect, useId, useState } from 'react';
+import AppHeader from '@/components/AppHeader';
+import Avatar from '@/components/Avatar';
+import PasswordDialog from '@/components/PasswordDialog';
+import { useAccount } from '@/hooks/useAccount';
+import { removePhoto, updateAccount, uploadPhoto } from '@/lib/device';
+
+type Result = { ok: boolean; text: string } | null;
+
+const message = (failure: unknown) => (failure instanceof Error ? failure.message : 'Something went wrong.');
+
+function Feedback({ result }: { result: Result }) {
+  if (!result) return null;
+  return <p role={result.ok ? 'status' : 'alert'} className={`text-sm ${result.ok ? 'text-success' : 'text-danger'}`}>{result.text}</p>;
+}
+
+// Crop to a square and shrink before uploading, so any photo stays small.
+async function squarePhoto(file: File) {
+  const image = await createImageBitmap(file);
+  const side = Math.min(image.width, image.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  canvas.getContext('2d')!.drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, 256, 256);
+  image.close();
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not read that image.'))), 'image/jpeg', 0.85);
+  });
+}
+
+function Field({ label, ...input }: React.InputHTMLAttributes<HTMLInputElement> & { label: string }) {
+  return (
+    <label className="block space-y-1.5 text-sm">
+      <span className="text-muted">{label}</span>
+      <input {...input} className="transfer-field" />
+    </label>
+  );
+}
 
 export default function ProfilePage() {
+  const router = useRouter();
+  const { account, setAccount, error } = useAccount();
+  const inputId = useId();
   const [name, setName] = useState('');
-  const [savedName, setSavedName] = useState('');
-  const [account, setAccount] = useState<Profile>();
-  const [status, setStatus] = useState<'connecting' | 'ready' | 'offline'>('connecting');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  const [feedback, setFeedback] = useState('');
+  const [username, setUsername] = useState('');
+  const [version, setVersion] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [photoResult, setPhotoResult] = useState<Result>(null);
+  const [accountResult, setAccountResult] = useState<Result>(null);
 
+  useEffect(() => setVersion(Date.now()), []);
   useEffect(() => {
-    let alive = true;
-    loadProfile().then((profile) => {
-      if (!alive) return;
-      setAccount(profile);
-      setName(profile.name);
-      setSavedName(profile.name);
-      setStatus('ready');
-    }).catch(() => {
-      if (alive) setStatus('offline');
-    });
-    return () => { alive = false; };
-  }, []);
+    if (account === null && !error) router.replace('/sign-in');
+  }, [account, error, router]);
+  useEffect(() => {
+    if (!account) return;
+    setName(account.name);
+    setUsername(account.username);
+  }, [account]);
 
-  async function saveName() {
-    setSaving(true);
-    setError('');
-    setFeedback('');
+  async function run(report: (result: Result) => void, action: () => Promise<string>) {
+    setBusy(true);
+    report(null);
     try {
-      const profile = await renameProfile(name.trim());
-      setName(profile.name);
-      setSavedName(profile.name);
-      setFeedback('Display name saved.');
+      report({ ok: true, text: await action() });
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Could not save your display name.');
+      report({ ok: false, text: message(failure) });
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   }
 
+  const changed = account && (name.trim() !== account.name || username.trim().toLowerCase() !== account.username);
+
   return (
-    <TransferShell mode="profile" status={status}>
-      <form className="transfer-panel space-y-3" onSubmit={(event) => { event.preventDefault(); void saveName(); }}>
-        <div>
-          <label htmlFor="display-name" className="block font-semibold">Display name</label>
-          <p className="mt-1 text-sm text-muted">Other devices see this name when you send or receive files.</p>
-        </div>
-        <input
-          id="display-name" value={name} maxLength={80} required
-          disabled={status !== 'ready' || saving}
-          onChange={(event) => { setName(event.target.value); setFeedback(''); }}
-          className="min-h-11 w-full rounded-lg border border-outline bg-background px-3 focus-visible:outline-2 focus-visible:outline-accent"
-        />
-        <button type="submit" className="transfer-button transfer-button-primary" disabled={status !== 'ready' || saving || !name.trim() || savedName === name.trim()}>
-          {saving ? 'Saving…' : 'Save name'}
-        </button>
-        {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-        {feedback && <p role="status" className="text-sm text-success">{feedback}</p>}
-      </form>
-      {account && (
-        <dl className="transfer-panel mt-4 space-y-3 text-sm">
-          <div><dt className="text-muted">Username</dt><dd className="mt-1">{account.username}</dd></div>
-          {account.email && <div><dt className="text-muted">Email</dt><dd className="mt-1 wrap-anywhere">{account.email}</dd></div>}
-        </dl>
-      )}
-    </TransferShell>
+    <div className="min-h-screen">
+      <AppHeader title="Profile" account={account} version={version} onLoggedOut={() => router.replace('/')} />
+      <main className="mx-auto max-w-[1000px] px-4 py-6">
+        {error && <p role="alert" className="transfer-panel text-sm text-danger">{error}</p>}
+        {account && (
+          <div className="grid items-start gap-4 lg:grid-cols-[1fr_1.4fr_1.4fr]">
+            <section className="transfer-panel flex flex-col items-center gap-3 text-center" aria-label="Profile photo">
+              <Avatar account={account} size={96} version={version} />
+              <div>
+                <p className="font-semibold wrap-anywhere">{account.name}</p>
+                <p className="text-sm text-muted wrap-anywhere">@{account.username}</p>
+                {account.email && <p className="text-xs text-muted wrap-anywhere">{account.email}</p>}
+              </div>
+              <input
+                id={inputId}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="peer sr-only"
+                disabled={busy}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = '';
+                  if (!file) return;
+                  void run(setPhotoResult, async () => {
+                    await uploadPhoto(await squarePhoto(file));
+                    setVersion(Date.now());
+                    setAccount({ ...account, hasPhoto: true });
+                    return 'Photo updated.';
+                  });
+                }}
+              />
+              <label htmlFor={inputId} className="transfer-button transfer-button-secondary cursor-pointer rounded-full peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
+                <Camera size={16} aria-hidden="true" /> {account.hasPhoto ? 'Change photo' : 'Add photo'}
+              </label>
+              {account.hasPhoto && (
+                <button
+                  type="button"
+                  className="transfer-link min-h-11"
+                  disabled={busy}
+                  onClick={() => void run(setPhotoResult, async () => {
+                    await removePhoto();
+                    setAccount({ ...account, hasPhoto: false });
+                    return 'Photo removed.';
+                  })}
+                >
+                  Remove photo
+                </button>
+              )}
+              <Feedback result={photoResult} />
+            </section>
+
+            <form
+              className="transfer-panel space-y-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void run(setAccountResult, async () => {
+                  setAccount(await updateAccount(name.trim(), username.trim()));
+                  return 'Changes saved.';
+                });
+              }}
+            >
+              <h2 className="font-semibold">Account</h2>
+              <Field label="Display name" value={name} required maxLength={80} onChange={(event) => setName(event.target.value)} />
+              <Field label="Username" value={username} required minLength={3} maxLength={32} autoCapitalize="none" onChange={(event) => setUsername(event.target.value)} />
+              <button type="submit" className="transfer-button transfer-button-primary" disabled={busy || !changed || !name.trim()}>
+                Save changes
+              </button>
+              <Feedback result={accountResult} />
+            </form>
+
+            <PasswordDialog username={account.username} />
+          </div>
+        )}
+      </main>
+    </div>
   );
 }

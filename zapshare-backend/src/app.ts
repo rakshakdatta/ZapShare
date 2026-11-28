@@ -7,13 +7,7 @@ import { createDeviceRouter } from './device/device.controller';
 import { DeviceService } from './device/device.service';
 import { allowsWebOrigin, handleHttpError, HttpError } from './http';
 import { createPairingRouter } from './pairing/pairing.controller';
-import { Profile } from './profile/entities/profile.entity';
-import { createProfileRouter } from './profile/profile.controller';
-import { ProfileService } from './profile/profile.service';
 import { createQrRouter } from './qr/qr.controller';
-import { Transfer } from './transfer/entities/transfer.entity';
-import { createTransferRouter } from './transfer/transfer.controller';
-import { TransferService } from './transfer/transfer.service';
 
 export function createApp(
   dataSource: DataSource,
@@ -41,16 +35,6 @@ export function createApp(
   app.get('/', (_request, response) => {
     response.type('text').send('ZapShare Backend is up and running 🚀');
   });
-  app.use(
-    '/profile',
-    createProfileRouter(new ProfileService(dataSource.getRepository(Profile))),
-  );
-  app.use(
-    '/transfer',
-    createTransferRouter(
-      new TransferService(dataSource.getRepository(Transfer)),
-    ),
-  );
   app.use('/pairing', createPairingRouter());
   app.use('/qr', createQrRouter());
   app.use(['/auth', '/device'], (request, _response, next) => {

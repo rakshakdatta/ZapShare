@@ -15,8 +15,6 @@ Set `DATABASE_URL` in `.env` or in the shell before starting. See `.env.example`
 
 The HTTP routes include `/auth` for account creation, login, and logout, and `/device` for the account's display name and history. HTTP and Socket.IO use the same session cookie. The receiver confirms completion before the backend saves one metadata record for both sides.
 
-Use `npm.cmd run import:sqlite -- .\zapshare.db` to import your previous metadata into PostgreSQL. The importer opens the source database read-only and can be rerun safely.
-
 ## Tests
 
 ```powershell

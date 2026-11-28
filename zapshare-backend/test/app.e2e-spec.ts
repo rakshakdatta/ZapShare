@@ -1,15 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { Express } from 'express';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { createApp } from '../src/app';
 import { Account } from '../src/auth/account.entity';
 import { createDataSource } from '../src/database/data-source';
-import { importSqlite } from '../src/database/import-sqlite';
 import { DeviceProfile } from '../src/device/device.entity';
 import { FileTransferHistory } from '../src/device/history.entity';
 
@@ -70,35 +65,6 @@ describe('ZapShare Express API with PostgreSQL', () => {
     await request(app)
       .post('/pairing/verify')
       .send({ code: '1234', to: 'peer-2' })
-      .expect(400);
-  });
-
-  it('creates, reads, and updates a profile in PostgreSQL', async () => {
-    const profile = {
-      id: 'client-profile',
-      username: 'Test user',
-      deviceName: 'Test laptop',
-    };
-    const created = await request(app)
-      .post('/profile')
-      .send(profile)
-      .expect(201);
-    const createdProfile = created.body as Record<string, unknown>;
-    expect(createdProfile).toMatchObject(profile);
-    expect(typeof createdProfile.createdAt).toBe('string');
-    const updated = await request(app)
-      .patch('/profile/client-profile')
-      .send({ deviceName: 'Desktop' })
-      .expect(200);
-    expect(updated.body).toMatchObject({ ...profile, deviceName: 'Desktop' });
-    const fetched = await request(app)
-      .get('/profile/client-profile')
-      .expect(200);
-    expect(fetched.body).toEqual(updated.body);
-    await request(app).get('/profile/unknown').expect(404);
-    await request(app)
-      .post('/profile')
-      .send({ username: 'Missing device' })
       .expect(400);
   });
 
@@ -299,80 +265,14 @@ describe('ZapShare Express API with PostgreSQL', () => {
     expect(await names('direction=all&search=name')).toEqual([]);
   });
 
-  it('stores and returns transfer sizes larger than a 32-bit integer', async () => {
-    const transfer = {
-      senderId: 'sender',
-      receiverId: 'receiver',
-      totalFiles: 2,
-      totalSize: 8_589_934_592,
-      status: 'pending',
-    };
-    const created = await request(app)
-      .post('/transfer')
-      .send(transfer)
-      .expect(201);
-    const { transferId } = created.body as { transferId: string };
-    await request(app)
-      .patch(`/transfer/${transferId}`)
-      .send({ status: 'completed' })
-      .expect(200);
-    const stored = await request(app)
-      .get(`/transfer/${transferId}`)
-      .expect(200);
-    expect(stored.body).toMatchObject({
-      ...transfer,
-      transferId,
-      status: 'completed',
-    });
-    await request(app)
-      .post('/transfer')
-      .send({ ...transfer, totalSize: -1 })
-      .expect(400);
-  });
-
-  it('imports SQLite metadata once and preserves the original identifiers and timestamps', async () => {
-    const folder = mkdtempSync(join(tmpdir(), 'zapshare-sqlite-test-'));
-    const path = join(folder, 'fixture.db');
-    try {
-      const sqlite = new DatabaseSync(path);
-      try {
-        sqlite.exec(`
-          CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT, deviceName TEXT, createdAt TEXT);
-          CREATE TABLE transfers (transferId TEXT PRIMARY KEY, senderId TEXT, receiverId TEXT,
-            timestamp TEXT, totalFiles INTEGER, totalSize INTEGER, status TEXT);
-          INSERT INTO users VALUES ('legacy-profile', 'Legacy user', 'Phone', '2025-06-14T12:00:00.000Z');
-          INSERT INTO transfers VALUES ('legacy-transfer', 'a', 'b', '2025-06-14T13:00:00.000Z',
-            1, 4294967296, 'completed');
-        `);
-      } finally {
-        sqlite.close();
-      }
-      if (!dataSource) throw new Error('Test database did not initialize.');
-      expect(await importSqlite(dataSource, path)).toEqual({
-        profiles: 1,
-        transfers: 1,
-      });
-      expect(await importSqlite(dataSource, path)).toEqual({
-        profiles: 0,
-        transfers: 0,
-      });
-      const profile = await request(app)
-        .get('/profile/legacy-profile')
-        .expect(200);
-      expect(profile.body).toMatchObject({
-        id: 'legacy-profile',
-        createdAt: '2025-06-14T12:00:00.000Z',
-      });
-      const transfer = await request(app)
-        .get('/transfer/legacy-transfer')
-        .expect(200);
-      expect(transfer.body).toMatchObject({
-        totalSize: 4_294_967_296,
-        timestamp: '2025-06-14T13:00:00.000Z',
-      });
-    } finally {
-      rmSync(path, { force: true });
-      rmdirSync(folder);
-    }
+  it('has dropped the tables of the first design', async () => {
+    const rows = await dataSource!.query<{ table_name: string }[]>(
+      'SELECT table_name FROM information_schema.tables WHERE table_schema = $1',
+      [schema],
+    );
+    const tables = rows.map((row) => row.table_name);
+    expect(tables).toContain('accounts');
+    expect(tables).not.toContain('users');
+    expect(tables).not.toContain('transfers');
   });
 });

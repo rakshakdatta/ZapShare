@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { v4 as uuid } from 'uuid';
 import { useWebRTC } from '@/hooks/useWebRTC';
 import { useWebSocket } from '@/hooks/useWebSocket';
-import { receiveFiles, sendFiles } from '@/lib/file-transfer';
+import { createReceiver, sendFiles } from '@/lib/file-transfer';
 import { endMessages, historySaveError, totalBytes } from '@/lib/transfer';
 import type { FileInfo } from '@/lib/transfer';
 
@@ -27,6 +27,7 @@ export type Transfer = {
   received: ReceivedFile[];
   // When the bytes started moving, for the time-left estimate.
   startedAt?: number;
+  finishedAt?: number;
   note?: string;
 };
 
@@ -36,8 +37,9 @@ type Job = {
   files: FileInfo[];
   source?: File[];
   directory?: FileSystemDirectoryHandle;
-  channel?: RTCDataChannel;
-  stop?: () => void;
+  // One per lane of the connection.
+  channels?: RTCDataChannel[];
+  receiver?: ReturnType<typeof createReceiver>;
   accepted?: boolean;
   // Set on the receiving side once every file has arrived.
   done?: boolean;
@@ -52,6 +54,9 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [notice, setNotice] = useState('');
   const linkRef = useRef<Link>(link);
+  // Chosen once, then used for later files until the connection ends.
+  const folderRef = useRef<FileSystemDirectoryHandle>(undefined);
+  const [folderName, setFolderName] = useState('');
   const jobs = useRef(new Map<string, Job>());
   const downloadUrls = useRef(new Set<string>());
 
@@ -59,12 +64,17 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
     const urls = downloadUrls.current;
     const running = jobs.current;
     return () => {
-      running.forEach((job) => job.stop?.());
+      running.forEach((job) => job.receiver?.stop());
       running.clear();
       urls.forEach((url) => URL.revokeObjectURL(url));
       urls.clear();
     };
   }, []);
+
+  function setFolder(folder?: FileSystemDirectoryHandle) {
+    folderRef.current = folder;
+    setFolderName(folder?.name ?? '');
+  }
 
   function setLink(next: Link) {
     linkRef.current = next;
@@ -77,18 +87,19 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
     ));
   }
 
-  // Marks a transfer finished. After success the sender closes the channel itself,
-  // because its last acknowledgment may still be on the way.
+  // Marks a transfer finished. After success the sender closes the channels itself,
+  // because its last acknowledgments may still be on the way.
   function settle(id: string, succeeded: boolean, note?: string) {
     const job = jobs.current.get(id);
     if (!job) return;
     jobs.current.delete(id);
     if (!succeeded) {
-      job.stop?.();
-      job.channel?.close();
+      job.receiver?.stop();
+      job.channels?.forEach((channel) => channel.close());
     }
     update(id, (transfer) => ({
       status: succeeded ? 'complete' : 'failed',
+      finishedAt: Date.now(),
       bytes: succeeded ? totalBytes(transfer.files) : transfer.bytes,
       note,
     }));
@@ -106,6 +117,7 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
       else settle(id, false, endMessages.disconnected);
     }
     rtc.close();
+    setFolder(undefined);
     setLink({ state: 'idle' });
     setNotice(message);
   }
@@ -122,12 +134,12 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
     },
     onFileChannel(id, channel) {
       const job = jobs.current.get(id);
-      if (!job || job.direction !== 'in' || !job.accepted || job.channel) {
+      if (!job || job.direction !== 'in' || !job.accepted) {
         channel.close();
         return;
       }
-      job.channel = channel;
-      job.stop = receiveFiles(channel, job.files, {
+      (job.channels ??= []).push(channel);
+      job.receiver ??= createReceiver(job.files, {
         directory: job.directory,
         onProgress(index, bytes) {
           update(id, () => ({ bytes: bytesBefore(job.files, index) + bytes }));
@@ -149,22 +161,23 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
         },
         onError: (error) => failTransfer(id, error),
       });
+      job.receiver.attach(channel);
     },
   });
 
   async function sendOn(id: string, job: Job, files: File[]) {
     try {
-      const channel = rtc.createFileChannel(id);
-      job.channel = channel;
-      await new Promise<void>((resolve, reject) => {
+      const channels = rtc.createFileChannels(id, totalBytes(files));
+      job.channels = channels;
+      await Promise.all(channels.map((channel) => new Promise<void>((resolve, reject) => {
         channel.addEventListener('open', () => resolve(), { once: true });
         channel.addEventListener('close', () => reject(new Error('The file connection closed.')), { once: true });
-      });
-      await sendFiles(channel, files, (index, bytes) => {
+      })));
+      await sendFiles(channels, files, (index, bytes) => {
         if (jobs.current.has(id)) update(id, () => ({ bytes: bytesBefore(files, index) + bytes }));
       });
       if (jobs.current.has(id)) update(id, () => ({ status: 'confirming' }));
-      channel.close();
+      channels.forEach((channel) => channel.close());
     } catch (error) {
       // If the other device cancelled, its closed channel can beat the server's notice here.
       // Give that notice a moment so the screen shows the real reason.
@@ -235,6 +248,8 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
     link,
     transfers,
     notice,
+    folderName,
+    forgetFolder: () => setFolder(undefined),
 
     async connect(code: string, name: string) {
       if (linkRef.current.state !== 'idle') return;
@@ -280,8 +295,9 @@ export function usePeerLink(name: string, onSessionEnded: () => void) {
       if (!job || job.direction !== 'in' || job.accepted) return;
       const indexes = [...accepted].sort((a, b) => a - b);
       if (indexes.length > 0) {
+        if (directory) setFolder(directory);
         job.accepted = true;
-        job.directory = directory;
+        job.directory = folderRef.current;
         job.files = indexes.map((index) => job.files[index]);
         update(id, () => ({ status: 'active', startedAt: Date.now(), files: job.files }));
       }

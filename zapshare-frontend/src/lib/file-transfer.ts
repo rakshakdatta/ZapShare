@@ -1,105 +1,133 @@
+// Moves files over one or more WebRTC data channels. Each file is cut into blocks, and
+// every channel takes the next block as soon as it can, so a slow one does not hold up
+// the others. On a channel, a block is one JSON header followed by its bytes in chunks.
 import type { FileInfo } from './transfer';
 
-const chunkBytes = 16 * 1024;
-const windowBytes = 2 * 1024 * 1024;
-const bufferLimit = 512 * 1024;
+// Both devices run this file, so they always agree on these sizes.
+const chunkBytes = 64 * 1024;
+const blockBytes = 1024 * 1024;
+// How much may be on the way, unconfirmed, across all channels together.
+const windowBlocks = 10;
+// Even with many channels, each one keeps a few blocks on the way.
+const minBlocksPerChannel = 3;
+const bufferLimit = 1024 * 1024;
+// The receiver refuses to hold more than this before writing it.
+const maxQueuedBytes = 48 * 1024 * 1024;
 const idleTimeout = 45_000;
 
 type Progress = (fileIndex: number, fileBytes: number) => void;
+type Block = { index: number; offset: number; length: number };
 type Sink = {
-  write(chunk: ArrayBuffer): void | Promise<void>;
+  write(offset: number, parts: ArrayBuffer[]): void | Promise<void>;
   finish(): Promise<Blob | undefined>;
   abort(): void | Promise<void>;
 };
 
-function waitForChannelEvent(
-  channel: RTCDataChannel,
-  event: 'message' | 'bufferedamountlow',
-  matches: (event: Event) => boolean,
-  send?: () => Promise<void>,
-) {
+// Resolves on the next matching event, or fails if the channel closes or goes quiet.
+function waitFor(channel: RTCDataChannel, listen: (wake: () => void) => () => void) {
   return new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(
-      () => fail(new Error('The other device stopped responding.')),
-      idleTimeout,
-    );
-    const cleanup = () => {
-      clearTimeout(timeout);
-      channel.removeEventListener(event, onEvent);
-      channel.removeEventListener('close', onClose);
-      channel.removeEventListener('error', onClose);
-    };
-    const fail = (error: unknown) => {
-      cleanup();
-      reject(error);
-    };
-    const onClose = () => fail(new Error('The file connection closed.'));
-    const onEvent = (message: Event) => {
-      try {
-        if (!matches(message)) return;
-        cleanup();
-        resolve();
-      } catch (error) {
-        fail(error);
-      }
-    };
-
-    if (channel.readyState !== 'open') return onClose();
-    channel.addEventListener(event, onEvent);
+    if (channel.readyState !== 'open') {
+      reject(new Error('The file connection closed.'));
+      return;
+    }
+    const timeout = setTimeout(() => finish(new Error('The other device stopped responding.')), idleTimeout);
+    const onClose = () => finish(new Error('The file connection closed.'));
+    const stop = listen(() => finish());
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onClose);
-    void send?.().catch(fail);
+
+    function finish(error?: Error) {
+      clearTimeout(timeout);
+      stop();
+      channel.removeEventListener('close', onClose);
+      channel.removeEventListener('error', onClose);
+      if (error) reject(error);
+      else resolve();
+    }
   });
 }
 
-function waitForWindow(
+function drained(channel: RTCDataChannel) {
+  return waitFor(channel, (wake) => {
+    channel.addEventListener('bufferedamountlow', wake);
+    return () => channel.removeEventListener('bufferedamountlow', wake);
+  });
+}
+
+// One channel's share of a file: send blocks until none are left, then wait for the replies.
+async function sendBlocks(
   channel: RTCDataChannel,
   file: File,
   index: number,
-  start: number,
-  end: number,
+  limit: number,
+  take: () => number | undefined,
+  onAck: (bytes: number) => void,
 ) {
-  return waitForChannelEvent(
-    channel,
-    'message',
-    (event) => {
-      const { data } = event as MessageEvent;
-      const ack = typeof data === 'string' ? JSON.parse(data) : null;
-      if (ack?.type !== 'ack' || ack.index !== index || ack.offset !== end) {
-        throw new Error('The receiver sent an invalid acknowledgment.');
+  const pending = new Map<number, number>();
+  let invalid: Error | undefined;
+  let wake: (() => void) | undefined;
+
+  function onMessage({ data }: MessageEvent) {
+    const ack = typeof data === 'string' ? JSON.parse(data) : null;
+    const length = ack?.type === 'ack' && ack.index === index ? pending.get(ack.offset) : undefined;
+    if (length === undefined) {
+      invalid = new Error('The receiver sent an invalid acknowledgment.');
+    } else {
+      pending.delete(ack.offset);
+      onAck(length);
+    }
+    wake?.();
+  }
+
+  // Waits only while `blocked` is true. Each acknowledgment checks again.
+  async function waitWhile(blocked: () => boolean) {
+    while (!invalid && blocked()) {
+      await waitFor(channel, (resolve) => {
+        wake = resolve;
+        return () => { wake = undefined; };
+      });
+    }
+    if (invalid) throw invalid;
+  }
+
+  channel.addEventListener('message', onMessage);
+  try {
+    for (;;) {
+      await waitWhile(() => pending.size >= limit);
+      const offset = take();
+      if (offset === undefined) break;
+      const length = Math.min(blockBytes, file.size - offset);
+      const data = await file.slice(offset, offset + length).arrayBuffer();
+      pending.set(offset, length);
+      channel.send(JSON.stringify({ type: 'block', index, offset, length }));
+      for (let start = 0; start < length; start += chunkBytes) {
+        if (channel.bufferedAmount > bufferLimit) await drained(channel);
+        channel.send(data.slice(start, start + chunkBytes));
       }
-      return true;
-    },
-    async () => {
-      if (file.size === 0) {
-        channel.send(JSON.stringify({ type: 'empty', index }));
-        return;
-      }
-      const data = await file.slice(start, end).arrayBuffer();
-      for (let offset = 0; offset < data.byteLength; offset += chunkBytes) {
-        if (channel.bufferedAmount > bufferLimit) {
-          await waitForChannelEvent(channel, 'bufferedamountlow', () => true);
-        }
-        channel.send(data.slice(offset, offset + chunkBytes));
-      }
-    },
-  );
+    }
+    await waitWhile(() => pending.size > 0);
+  } finally {
+    channel.removeEventListener('message', onMessage);
+  }
 }
 
-export async function sendFiles(channel: RTCDataChannel, files: File[], onProgress: Progress) {
-  channel.bufferedAmountLowThreshold = bufferLimit;
+export async function sendFiles(channels: RTCDataChannel[], files: File[], onProgress: Progress) {
+  for (const channel of channels) channel.bufferedAmountLowThreshold = bufferLimit;
+  const limit = Math.max(minBlocksPerChannel, Math.floor(windowBlocks / channels.length));
 
   for (const [index, file] of files.entries()) {
-    if (file.size === 0) {
-      await waitForWindow(channel, file, index, 0, 0);
-      onProgress(index, 0);
-      continue;
-    }
-    for (let start = 0; start < file.size; start += windowBytes) {
-      const end = Math.min(start + windowBytes, file.size);
-      await waitForWindow(channel, file, index, start, end);
-      onProgress(index, end);
-    }
+    // An empty file still needs one empty block, so the receiver creates it.
+    const blocks = Math.max(1, Math.ceil(file.size / blockBytes));
+    let next = 0;
+    let confirmed = 0;
+    const take = () => (next < blocks ? blockBytes * next++ : undefined);
+    // The file is done only when the receiver has written all of it.
+    await Promise.all(channels.map((channel) =>
+      sendBlocks(channel, file, index, limit, take, (bytes) => {
+        confirmed += bytes;
+        onProgress(index, confirmed);
+      }),
+    ));
   }
 }
 
@@ -109,17 +137,18 @@ export function folderPicker() {
   }).showDirectoryPicker;
 }
 
+// Where an arriving file goes. Blocks may come in any order.
 async function createSink(name: string, directory?: FileSystemDirectoryHandle): Promise<Sink> {
   if (!directory) {
-    const chunks: ArrayBuffer[] = [];
+    const blocks: ArrayBuffer[][] = [];
     return {
-      write: (chunk) => { chunks.push(chunk); },
+      write: (offset, parts) => { blocks[offset / blockBytes] = parts; },
       async finish() {
-        const blob = new Blob(chunks, { type: 'application/octet-stream' });
-        chunks.length = 0;
+        const blob = new Blob(blocks.flat(), { type: 'application/octet-stream' });
+        blocks.length = 0;
         return blob;
       },
-      abort: () => { chunks.length = 0; },
+      abort: () => { blocks.length = 0; },
     };
   }
 
@@ -141,7 +170,13 @@ async function createSink(name: string, directory?: FileSystemDirectoryHandle): 
   try {
     const writer = await handle.createWritable();
     return {
-      write: (chunk) => writer.write(chunk),
+      async write(offset, parts) {
+        let position = offset;
+        for (const data of parts) {
+          await writer.write({ type: 'write', position, data });
+          position += data.byteLength;
+        }
+      },
       async finish() {
         await writer.close();
         return undefined;
@@ -168,19 +203,22 @@ type ReceiveOptions = {
   onError: (error: unknown) => void;
 };
 
-export function receiveFiles(channel: RTCDataChannel, files: FileInfo[], options: ReceiveOptions) {
+// Collects blocks from every channel that is attached, and writes them one at a time.
+export function createReceiver(files: FileInfo[], options: ReceiveOptions) {
   let index = 0;
-  let offset = 0;
-  let acknowledgedOffset = 0;
+  let written = 0;
+  // Blocks of the current file already announced, to reject repeats.
+  let claimed = new Set<number>();
   let sink: Sink | undefined;
   let stopped = false;
   let queuedBytes = 0;
   let queue = Promise.resolve();
+  const detach: (() => void)[] = [];
 
   function stop() {
     if (stopped) return;
     stopped = true;
-    channel.removeEventListener('message', onMessage);
+    detach.forEach((remove) => remove());
     void queue.then(() => sink?.abort()).catch(() => undefined);
   }
 
@@ -190,75 +228,99 @@ export function receiveFiles(channel: RTCDataChannel, files: FileInfo[], options
     options.onError(error);
   }
 
-  async function receive(data: unknown) {
+  async function write(channel: RTCDataChannel, block: Block, parts: ArrayBuffer[]) {
     const file = files[index];
-    if (!file) throw new Error('Unexpected data after the last file.');
-
-    if (data instanceof ArrayBuffer) {
-      if (data.byteLength === 0 || data.byteLength > chunkBytes ||
-          offset + data.byteLength > file.size ||
-          offset + data.byteLength - acknowledgedOffset > windowBytes) {
-        throw new Error('The sender sent an invalid file chunk.');
-      }
-      sink ??= await createSink(file.name, options.directory);
-      if (stopped) return;
-      await sink.write(data);
-      offset += data.byteLength;
-    } else {
-      const empty = typeof data === 'string' ? JSON.parse(data) : null;
-      if (empty?.type !== 'empty' || empty.index !== index || file.size !== 0) {
-        throw new Error('The sender sent an invalid file message.');
-      }
-      sink ??= await createSink(file.name, options.directory);
-    }
+    sink ??= await createSink(file.name, options.directory);
     if (stopped) return;
+    if (block.length > 0) await sink.write(block.offset, parts);
+    if (stopped) return;
+    written += block.length;
 
-    const fileDone = offset === file.size;
-    if (!fileDone && offset - acknowledgedOffset < windowBytes) return;
-
+    const fileDone = written === file.size;
     if (fileDone) {
       const blob = await sink.finish();
       sink = undefined;
       if (stopped) return;
       options.onFile(index, blob);
     }
-    channel.send(JSON.stringify({ type: 'ack', index, offset }));
-    options.onProgress(index, offset);
-    acknowledgedOffset = offset;
-
+    options.onProgress(index, written);
+    const reply = JSON.stringify({ type: 'ack', index: block.index, offset: block.offset });
     if (fileDone) {
+      // Move on before replying: the reply lets the sender start the next file.
       index++;
-      offset = 0;
-      acknowledgedOffset = 0;
-      if (index === files.length) {
-        stop();
-        options.onDone();
-      }
+      written = 0;
+      claimed = new Set();
+    }
+    channel.send(reply);
+    if (index === files.length) {
+      stop();
+      options.onDone();
     }
   }
 
-  let queuedMessages = 0;
-  function onMessage({ data }: MessageEvent) {
-    if (stopped) return;
-    const bytes = data instanceof ArrayBuffer ? data.byteLength : 0;
-    queuedBytes += bytes;
-    queuedMessages++;
-    if (queuedBytes > windowBytes || queuedMessages > windowBytes / chunkBytes + 1) {
-      fail(new Error('The sender exceeded the receive buffer.'));
-      return;
-    }
+  function complete(channel: RTCDataChannel, block: Block, parts: ArrayBuffer[]) {
     queue = queue.then(async () => {
       try {
-        if (!stopped) await receive(data);
+        if (!stopped) await write(channel, block, parts);
       } catch (error) {
         fail(error);
       } finally {
-        queuedBytes -= bytes;
-        queuedMessages--;
+        queuedBytes -= block.length;
       }
     });
   }
 
-  channel.addEventListener('message', onMessage);
-  return stop;
+  function attach(channel: RTCDataChannel) {
+    // The block this channel is in the middle of.
+    let block: Block | undefined;
+    let parts: ArrayBuffer[] = [];
+    let got = 0;
+
+    function header(data: unknown) {
+      const next = typeof data === 'string' ? JSON.parse(data) : null;
+      const file = files[index];
+      if (
+        block || !file || next?.type !== 'block' || next.index !== index ||
+        !Number.isSafeInteger(next.offset) || next.offset < 0 || next.offset % blockBytes !== 0 ||
+        (next.offset >= file.size && !(file.size === 0 && next.offset === 0)) ||
+        next.length !== Math.min(blockBytes, file.size - next.offset) ||
+        claimed.has(next.offset)
+      ) {
+        throw new Error('The sender sent an invalid file message.');
+      }
+      claimed.add(next.offset);
+      block = { index, offset: next.offset, length: next.length };
+      parts = [];
+      got = 0;
+    }
+
+    function chunk(data: ArrayBuffer) {
+      if (!block || data.byteLength === 0 || data.byteLength > chunkBytes || got + data.byteLength > block.length) {
+        throw new Error('The sender sent an invalid file chunk.');
+      }
+      queuedBytes += data.byteLength;
+      if (queuedBytes > maxQueuedBytes) throw new Error('The sender exceeded the receive buffer.');
+      parts.push(data);
+      got += data.byteLength;
+    }
+
+    function onMessage({ data }: MessageEvent) {
+      if (stopped) return;
+      try {
+        if (data instanceof ArrayBuffer) chunk(data);
+        else header(data);
+        if (block && got === block.length) {
+          complete(channel, block, parts);
+          block = undefined;
+        }
+      } catch (error) {
+        fail(error);
+      }
+    }
+
+    channel.addEventListener('message', onMessage);
+    detach.push(() => channel.removeEventListener('message', onMessage));
+  }
+
+  return { attach, stop };
 }

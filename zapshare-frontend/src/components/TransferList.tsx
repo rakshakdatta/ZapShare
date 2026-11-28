@@ -79,12 +79,24 @@ function Offer({ transfer, peer, from }: { transfer: Transfer; peer: PeerLink; f
           );
         })}
       </ul>
+      {peer.folderName ? (
+        <p className="flex flex-wrap items-center gap-x-3 px-4 pt-3 text-xs text-muted">
+          <span className="wrap-anywhere">Saving to folder “{peer.folderName}”</span>
+          <button type="button" className="transfer-link min-h-11 text-xs" onClick={peer.forgetFolder}>
+            Use downloads instead
+          </button>
+        </p>
+      ) : !canPickFolder && (
+        <p className="px-4 pt-3 text-xs text-muted">
+          Saving straight to a folder isn’t available here. It needs a supporting browser on localhost or HTTPS.
+        </p>
+      )}
       {error && <p role="alert" className="px-4 pt-2 text-sm text-danger">{error}</p>}
       <div className="flex flex-wrap gap-2 p-4">
         <button type="button" className="transfer-button transfer-button-secondary rounded-full" onClick={() => void peer.respondFiles(transfer.id, [])}>
           Decline
         </button>
-        {canPickFolder && (
+        {canPickFolder && !peer.folderName && (
           <button type="button" className="transfer-button transfer-button-secondary rounded-full" disabled={chosen.size === 0} onClick={() => void saveToFolder()}>
             <FolderDown size={16} aria-hidden="true" /> Save to folder
           </button>
@@ -99,6 +111,22 @@ function Offer({ transfer, peer, from }: { transfer: Transfer; peer: PeerLink; f
         </button>
       </div>
     </article>
+  );
+}
+
+// Average speed since the files were accepted.
+function speed(bytes: number, milliseconds: number) {
+  return `${formatBytes(bytes / (Math.max(1, milliseconds) / 1000))}/s`;
+}
+
+function Timing({ transfer }: { transfer: Transfer }) {
+  const { startedAt, finishedAt, status, bytes } = transfer;
+  if (status !== 'complete' || !startedAt || !finishedAt) return null;
+  const taken = finishedAt - startedAt;
+  return (
+    <p className="mt-0.5 text-xs text-muted">
+      {formatBytes(bytes)} in {(taken / 1000).toFixed(1)} s · {speed(bytes, taken)}
+    </p>
   );
 }
 
@@ -125,7 +153,9 @@ function Running({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
     ? 'Waiting for the other device to accept…'
     : transfer.status === 'confirming'
       ? 'Finishing…'
-      : `${sending ? 'Sending' : 'Receiving'} ${Math.floor(progress)}%${timeLeft(transfer, size)}`;
+      : `${sending ? 'Sending' : 'Receiving'} ${Math.floor(progress)}%`
+        + (transfer.startedAt && transfer.bytes > 0 ? ` · ${speed(transfer.bytes, Date.now() - transfer.startedAt)}` : '')
+        + timeLeft(transfer, size);
 
   return (
     <article className="transfer-panel space-y-2">
@@ -176,6 +206,7 @@ function Received({ transfer, peer }: { transfer: Transfer; peer: PeerLink }) {
           </button>
         )}
       </div>
+      <Timing transfer={transfer} />
       {transfer.note && <p role="alert" className="mt-1 text-sm text-danger">{transfer.note}</p>}
       <ul className="mt-1 max-h-72 divide-y divide-outline overflow-y-auto">
         {transfer.received.map((file, index) => (
@@ -208,6 +239,7 @@ function Finished({ transfer }: { transfer: Transfer }) {
         {sent && <CircleCheck size={18} aria-hidden="true" />}
         {sent ? `${count(transfer.files.length)} sent` : transfer.direction === 'out' ? 'Not sent' : 'Not received'}
       </h3>
+      <Timing transfer={transfer} />
       {transfer.note && <p role="alert" className="mt-1 text-sm text-danger">{transfer.note}</p>}
       <ul className="mt-1 max-h-72 divide-y divide-outline overflow-y-auto">
         {transfer.files.map((file, index) => <TransferFileRow key={index} file={file} />)}

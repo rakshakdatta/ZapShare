@@ -9,8 +9,8 @@ export type Device = {
 };
 
 export type SignalMessage =
-  | { id: string; type: 'offer' | 'answer'; data: RTCSessionDescriptionInit }
-  | { id: string; type: 'candidate'; data: RTCIceCandidateInit };
+  | { id: string; type: 'offer' | 'answer'; data: RTCSessionDescriptionInit & { lane?: number } }
+  | { id: string; type: 'candidate'; data: RTCIceCandidateInit & { lane?: number } };
 
 export type EndReason = 'completed' | 'declined' | 'cancelled' | 'disconnected' | 'expired';
 
